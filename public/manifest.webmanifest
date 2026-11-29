@@ -1,0 +1,20 @@
+{
+  "id": "/",
+  "name": "Folio — Your personal library",
+  "short_name": "Folio",
+  "description": "A considered home for your books and the stories you listen to.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#f5f1e8",
+  "theme_color": "#f5f1e8",
+  "icons": [
+    {
+      "src": "/icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
