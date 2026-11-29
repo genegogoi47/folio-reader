@@ -641,3 +641,33 @@ button:disabled { cursor: not-allowed; opacity: .55; }
   .continue-card h2 { font-size: clamp(21px, 6.2vw, 23px); }
   .continue-card__art .book-cover { width: clamp(78px, 25vw, 90px); }
 }
+
+/* PDF import milestone */
+.book-cover--image { padding: 0; background: #eee9df; }
+.book-cover--image::after { display: none; }
+.book-cover--image img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.pdf-import-progress { margin-top: 15px; padding: 13px; border: 1px solid #e2dbcf; border-radius: 11px; background: #f0ebe1; }
+.pdf-import-progress__heading { display: flex; align-items: center; gap: 8px; color: #605847; font-size: 10px; }
+.pdf-import-progress__heading strong { flex: 1; font-weight: 600; }
+.pdf-import-progress__heading span { color: #96774f; font-variant-numeric: tabular-nums; }
+.pdf-import-progress__track { height: 5px; margin-top: 11px; overflow: hidden; border-radius: 99px; background: #ddd5c8; }
+.pdf-import-progress__track span { display: block; height: 100%; border-radius: inherit; background: #a77b4f; transition: width .2s ease; }
+.pdf-import-progress > p { margin: 9px 0 0; color: #898173; font-size: 9px; line-height: 1.5; }
+.pdf-import-spinner { flex: 0 0 auto; animation: pdf-spin 1.1s linear infinite; }
+@keyframes pdf-spin { to { transform: rotate(360deg); } }
+.pdf-import-message { display: flex; align-items: flex-start; gap: 8px; margin-top: 13px; padding: 11px 12px; border-radius: 10px; font-size: 10px; line-height: 1.55; }
+.pdf-import-message svg { flex: 0 0 auto; margin-top: 1px; }
+.pdf-import-message--error { background: #f5e8e3; color: #9a4b3d; }
+.pdf-import-message--success { background: #e8eee3; color: #55724d; }
+.pdf-import-action { min-height: 36px; padding: 0 15px; font-size: 10px; }
+.pdf-import-action:disabled, .file-pick-button:disabled, .modal-close:disabled { cursor: wait; opacity: .55; }
+.pdf-detection-note { display: grid; gap: 5px; margin-top: 18px; padding: 12px 13px; border: 1px solid #dce5d6; border-radius: 10px; background: #edf2e9; }
+.pdf-detection-note strong { color: #526b4b; font-size: 10px; }
+.pdf-detection-note span { color: #78816f; font-size: 9px; line-height: 1.55; }
+.pdf-detection-note--scanned { border-color: #e8ddc9; background: #f3eee4; }
+.pdf-detection-note--scanned strong { color: #8a6b44; }
+.pdf-detection-note--scanned span { color: #897e6c; }
+@media (max-width: 620px) {
+  .pdf-import-progress__heading { font-size: 9px; }
+  .pdf-import-progress { padding: 11px; }
+}

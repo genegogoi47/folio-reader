@@ -133,3 +133,18 @@ CPU multithreaded WebAssembly may need SharedArrayBuffer and cross-origin isolat
 - Sanitize allowed markup and restrict resource protocols.
 - Avoid injecting imported HTML directly into the main app origin without a careful isolation/sanitization strategy.
 - No server API key is required for the core experience.
+
+## PDF import implementation milestone
+
+The first active document-import vertical slice uses `pdfjs-dist` 6.5.438. Vite bundles the matching PDF.js module worker from the installed package; do not load a worker from an unrelated CDN version.
+
+The import flow currently:
+- accepts PDF files only;
+- reads PDF title and author metadata when present, falling back to the filename and an unknown-author label;
+- renders page 1 as a local cover thumbnail while preserving the original PDF blob;
+- reads embedded text page by page and reports progress;
+- extracts the PDF's existing outline/bookmarks, including their page destinations when resolvable;
+- estimates whether a document may be scanned by counting pages with meaningful embedded text;
+- stores the original PDF, cover thumbnail, per-page extracted text and outline in IndexedDB.
+
+This milestone does not yet run OCR, infer headings from the printed table of contents, rebuild paragraphs into the final reflowable reading format, or provide the PDF reader. Those are separate milestones. The original PDF remains the source of truth, especially for front matter and complex pages.
