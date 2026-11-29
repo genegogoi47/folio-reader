@@ -1,6 +1,8 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import type { Book } from '../../types/book';
+
+import { cleanBookAuthor, cleanBookTitle } from '../documents/metadata';
 import { saveImportedPdf } from '../storage/pdfLibrary';
 
 // Keep the worker bundled with the same pdfjs-dist version as the API.
@@ -40,7 +42,7 @@ function cleanString(value: unknown): string | undefined {
 }
 
 function titleFromFilename(filename: string): string {
-  return filename.replace(/\.pdf$/i, '').replace(/[_-]+/g, ' ').trim() || 'Untitled PDF';
+  return cleanBookTitle(filename) ?? 'Untitled PDF';
 }
 
 function coverFallbackTitle(title: string): string {
@@ -136,8 +138,8 @@ export async function importPdfFile(
     const metadataResult = await document.getMetadata();
     // PDF.js 6.x types metadata info as a generic object; narrow the fields we use.
     const info = metadataResult.info as unknown as { Title?: unknown; Author?: unknown };
-    const title = cleanString(info.Title) ?? titleFromFilename(file.name);
-    const author = cleanString(info.Author) ?? 'Unknown author';
+    const title = cleanBookTitle(info.Title) ?? titleFromFilename(file.name);
+    const author = cleanBookAuthor(info.Author) ?? 'Unknown author';
     const pageCount = document.numPages;
 
     onProgress({ phase: 'cover', completed: 0, total: pageCount, message: 'Preserving the original first page…' });

@@ -1,4 +1,6 @@
 import type { Book } from '../../types/book';
+
+import { cleanImportedBookMetadata } from '../documents/metadata';
 import type { PdfOutlineEntry } from '../pdf/pdfImport';
 
 const DATABASE_NAME = 'folio-local-library';
@@ -65,7 +67,11 @@ export async function getImportedPdfBooks(): Promise<Book[]> {
     });
     return records
       .sort((a, b) => b.importedAt.localeCompare(a.importedAt))
-      .map((record) => ({ ...record.book, coverImageUrl: URL.createObjectURL(record.coverBlob) }));
+      .map((record) => ({
+        ...record.book,
+        ...cleanImportedBookMetadata(record.book),
+        coverImageUrl: URL.createObjectURL(record.coverBlob),
+      }));
   } finally {
     database.close();
   }
@@ -104,6 +110,7 @@ export async function updatePdfReadingProgress(
         const safePage = Math.max(1, Math.min(totalPages || 1, Math.floor(pageNumber)));
         updatedBook = {
           ...record.book,
+          ...cleanImportedBookMetadata(record.book),
           lastPage: safePage,
           progress: totalPages > 0 ? Math.round((safePage / totalPages) * 100) : 0,
           lastOpened: new Date().toISOString().slice(0, 10),
