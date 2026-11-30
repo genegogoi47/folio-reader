@@ -1,16 +1,23 @@
 import { useCallback, useEffect, useRef, useState, type TouchEvent } from 'react';
+
 import {
   ArrowLeft,
+  BookOpen,
   ChevronLeft,
   ChevronRight,
   RotateCcw,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+
 import type { Book } from '../../types/book';
+import type { PdfOutlineEntry } from '../../core/pdf/pdfImport';
 import { getStoredPdf, updatePdfReadingProgress } from '../../core/storage/pdfLibrary';
+import '../../styles/reader-contents.css';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -27,6 +34,8 @@ type Props = {
 
 export function PdfReader({ book, onClose, onProgress, onToast }: Props) {
   const [pdf, setPdf] = useState<PdfDocument | null>(null);
+  const [outline, setOutline] = useState<PdfOutlineEntry[]>([]);
+  const [contentsOpen, setContentsOpen] = useState(false);
   const [pageNumber, setPageNumber] = useState(Math.max(1, book.lastPage ?? 1));
   const [pageCount, setPageCount] = useState(book.pageCount ?? 0);
   const [zoom, setZoom] = useState(1);
@@ -35,6 +44,7 @@ export function PdfReader({ book, onClose, onProgress, onToast }: Props) {
   const [rendering, setRendering] = useState(false);
   const [error, setError] = useState('');
   const [loadMessage, setLoadMessage] = useState('Opening your book…');
+
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const touchStartX = useRef<number | null>(null);
@@ -62,7 +72,6 @@ export function PdfReader({ book, onClose, onProgress, onToast }: Props) {
   useEffect(() => {
     let cancelled = false;
     let loadingTask: PdfLoadingTask | undefined;
-
     const openPdf = async () => {
       setLoading(true);
       setError('');
@@ -73,13 +82,12 @@ export function PdfReader({ book, onClose, onProgress, onToast }: Props) {
           throw new Error('This PDF could not be found in this browser\'s local library. Please import it again on this device.');
         }
         if (cancelled) return;
+        setOutline(stored.outline ?? []);
         setLoadMessage('Preparing the original pages…');
         const bytes = new Uint8Array(await stored.file.arrayBuffer());
         if (cancelled) return;
         loadingTask = pdfjsLib.getDocument({ data: bytes, useSystemFonts: true });
         const documentProxy = await loadingTask.promise;
-        // The loading task owns the document lifecycle. Its destroy() method
-        // is called by the effect cleanup; PDFDocumentProxy has no destroy().
         if (cancelled) return;
         setPdf(documentProxy);
         setPageCount(documentProxy.numPages);
@@ -92,7 +100,6 @@ export function PdfReader({ book, onClose, onProgress, onToast }: Props) {
         }
       }
     };
-
     void openPdf();
     return () => {
       cancelled = true;
@@ -105,14 +112,12 @@ export function PdfReader({ book, onClose, onProgress, onToast }: Props) {
     let cancelled = false;
     let renderTask: RenderTaskLike | undefined;
     let pageProxy: Awaited<ReturnType<PdfDocument['getPage']>> | undefined;
-
     const renderPage = async () => {
       setRendering(true);
       setError('');
       try {
         pageProxy = await pdf.getPage(pageNumber);
         if (cancelled || !canvasRef.current) return;
-
         const baseViewport = pageProxy.getViewport({ scale: 1 });
         const availableWidth = Math.max(180, stageSize.width - 36);
         const availableHeight = Math.max(220, stageSize.height - 36);
@@ -121,12 +126,10 @@ export function PdfReader({ book, onClose, onProgress, onToast }: Props) {
         const viewport = pageProxy.getViewport({ scale });
         const canvas = canvasRef.current;
         const outputScale = Math.min(window.devicePixelRatio || 1, 2);
-
         canvas.width = Math.max(1, Math.floor(viewport.width * outputScale));
         canvas.height = Math.max(1, Math.floor(viewport.height * outputScale));
         canvas.style.width = `${Math.floor(viewport.width)}px`;
         canvas.style.height = `${Math.floor(viewport.height)}px`;
-
         renderTask = pageProxy.render({
           canvas,
           viewport,
@@ -143,7 +146,6 @@ export function PdfReader({ book, onClose, onProgress, onToast }: Props) {
         }
       }
     };
-
     void renderPage();
     return () => {
       cancelled = true;
@@ -172,16 +174,35 @@ export function PdfReader({ book, onClose, onProgress, onToast }: Props) {
   const previousPage = useCallback(() => goToPage(pageNumber - 1), [goToPage, pageNumber]);
   const nextPage = useCallback(() => goToPage(pageNumber + 1), [goToPage, pageNumber]);
 
+  const openOutlineEntry = useCallback((entry: PdfOutlineEntry) => {
+    if (typeof entry.pageNumber !== 'number' || !Number.isFinite(entry.pageNumber)) {
+      onToast('This PDF bookmark does not contain a page destination.');
+      return;
+    }
+    goToPage(entry.pageNumber);
+    setContentsOpen(false);
+  }, [goToPage, onToast]);
+
+  const activeOutlineIndex = outline.reduce((activeIndex, entry, index) => {
+    if (typeof entry.pageNumber !== 'number' || entry.pageNumber > pageNumber) return activeIndex;
+    if (activeIndex < 0) return index;
+    const activePage = outline[activeIndex]?.pageNumber ?? 0;
+    return entry.pageNumber >= activePage ? index : activeIndex;
+  }, -1);
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) return;
-      if (event.key === 'ArrowLeft') { event.preventDefault(); previousPage(); }
-      if (event.key === 'ArrowRight') { event.preventDefault(); nextPage(); }
-      if (event.key === 'Escape') onClose();
+      if (event.key === 'ArrowLeft' && !contentsOpen) { event.preventDefault(); previousPage(); }
+      if (event.key === 'ArrowRight' && !contentsOpen) { event.preventDefault(); nextPage(); }
+      if (event.key === 'Escape') {
+        if (contentsOpen) setContentsOpen(false);
+        else onClose();
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [nextPage, onClose, previousPage]);
+  }, [nextPage, onClose, previousPage, contentsOpen]);
 
   const handleTouchStart = (event: TouchEvent<HTMLDivElement>) => {
     touchStartX.current = event.changedTouches[0]?.clientX ?? null;
@@ -210,6 +231,9 @@ export function PdfReader({ book, onClose, onProgress, onToast }: Props) {
           <span>{book.author} · Original page layout</span>
         </div>
         <div className="pdf-reader__top-actions">
+          <button className="pdf-reader__icon" onClick={() => setContentsOpen(true)} aria-label="Open table of contents" title="Table of contents">
+            <BookOpen size={18}/>
+          </button>
           <button className="pdf-reader__icon" onClick={() => setZoom((value) => Math.max(0.65, Number((value - 0.15).toFixed(2))))} disabled={zoom <= 0.65} aria-label="Zoom out"><ZoomOut size={18}/></button>
           <span className="pdf-reader__zoom-label">{Math.round(zoom * 100)}%</span>
           <button className="pdf-reader__icon" onClick={() => setZoom((value) => Math.min(2.5, Number((value + 0.15).toFixed(2))))} disabled={zoom >= 2.5} aria-label="Zoom in"><ZoomIn size={18}/></button>
@@ -240,6 +264,49 @@ export function PdfReader({ book, onClose, onProgress, onToast }: Props) {
         </div>
         <button className="pdf-reader__nav-button" onClick={nextPage} disabled={loading || pageNumber >= pageCount}><span>Next</span><ChevronRight size={19}/></button>
       </footer>
+
+      {contentsOpen && (
+        <div className="pdf-reader__contents-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setContentsOpen(false); }}>
+          <aside className="pdf-reader__contents-panel" role="dialog" aria-modal="true" aria-label="Table of contents">
+            <header className="pdf-reader__contents-header">
+              <div>
+                <span className="pdf-reader__contents-eyebrow">YOUR BOOK</span>
+                <h2>Contents</h2>
+                <p>{outline.length ? `${outline.length} bookmark ${outline.length === 1 ? 'entry' : 'entries'}` : 'Chapter navigation'}</p>
+              </div>
+              <button className="pdf-reader__contents-close" onClick={() => setContentsOpen(false)} aria-label="Close contents"><X size={19}/></button>
+            </header>
+            {outline.length > 0 ? (
+              <nav className="pdf-reader__contents-list" aria-label="PDF bookmarks">
+                {outline.map((entry, index) => {
+                  const level = Math.max(0, Math.min(4, entry.level));
+                  const isActive = index === activeOutlineIndex;
+                  return (
+                    <button
+                      key={`${entry.title}-${entry.pageNumber ?? 'none'}-${index}`}
+                      className={`pdf-reader__contents-entry ${isActive ? 'is-active' : ''} ${typeof entry.pageNumber !== 'number' ? 'is-unavailable' : ''}`}
+                      style={{ paddingInlineStart: `${16 + level * 17}px` }}
+                      onClick={() => openOutlineEntry(entry)}
+                      disabled={typeof entry.pageNumber !== 'number'}
+                      aria-current={isActive ? 'location' : undefined}
+                    >
+                      <span className="pdf-reader__contents-entry-title">{entry.title}</span>
+                      <span className="pdf-reader__contents-page">{typeof entry.pageNumber === 'number' ? entry.pageNumber.toLocaleString() : '—'}</span>
+                    </button>
+                  );
+                })}
+              </nav>
+            ) : (
+              <div className="pdf-reader__contents-empty">
+                <BookOpen size={28}/>
+                <h3>No bookmarks found</h3>
+                <p>This PDF doesn't include a built-in table of contents. Automatic chapter detection from printed contents pages and headings is a planned next step.</p>
+              </div>
+            )}
+            <div className="pdf-reader__contents-footer">Select a chapter to open its original PDF page.</div>
+          </aside>
+        </div>
+      )}
     </div>
   );
 }
