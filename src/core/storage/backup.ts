@@ -18,6 +18,10 @@ type BackupManifest = {
 async function getAllFromStore<T>(dbName: string, storeName: string): Promise<T[]> {
   return new Promise((resolve) => {
     const req = window.indexedDB.open(dbName);
+    req.onupgradeneeded = () => {
+      // Database did not exist yet; abort so we do not create an empty v1 shell without stores.
+      req.transaction?.abort();
+    };
     req.onsuccess = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(storeName)) {

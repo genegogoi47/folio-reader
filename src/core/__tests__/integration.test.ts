@@ -14,6 +14,8 @@ import {
 } from '../storage/annotations';
 import { getAllAudioSegments, saveAudioSegment } from '../storage/audioLibrary';
 import { getImportedTextBooks, getStoredTextBook, updateTextBookProgress } from '../storage/textLibrary';
+import { saveImportedPdf } from '../storage/pdfLibrary';
+import { findNextSpeakableUnit } from '../audio/bookChapters';
 import { exportFullLibraryZip, restoreLibraryFromZip } from '../storage/backup';
 
 // 1x1 transparent PNG bytes for testing embedded cover & inline image extraction
@@ -220,5 +222,47 @@ describe('EPUB 2, EPUB 3, TXT, Annotations & Backup Integration', () => {
     await expect(
       restoreLibraryFromZip(new File([invalidZip], 'bad.zip', { type: 'application/zip' })),
     ).rejects.toThrow(/manifest\.json/i);
+  });
+
+  it('skips empty/image-only pages within a chapter and reads 1-based page 8 from pageTexts[7]', async () => {
+    const pdfBookId = 'pdf-atomic-fixture';
+    const pageTexts = [
+      '', '', '', '', '', '', '', // physical pages 1..7 empty
+      'My Story. On the final day of my sophomore year...', // physical page 8 -> index 7
+      'Page 9 continuation.',
+    ];
+    await saveImportedPdf({
+      id: pdfBookId,
+      book: {
+        id: pdfBookId,
+        title: 'Atomic Habits Fixture',
+        author: 'James Clear',
+        format: 'PDF',
+        category: 'Personal growth',
+        progress: 0,
+        addedAt: '2026-12-11',
+        cover: 'sand',
+        coverEyebrow: 'JAMES CLEAR',
+        coverTitle: 'ATOMIC HABITS',
+        pageCount: 9,
+        isImported: true,
+      },
+      file: new Blob([new Uint8Array([37, 80, 68, 70])], { type: 'application/pdf' }),
+      coverBlob: new Blob([TINY_PNG], { type: 'image/png' }),
+      pageTexts,
+      outline: [{ title: 'Introduction: My Story', pageNumber: 2, level: 0 }],
+      importedAt: '2026-12-11T00:00:00Z',
+    });
+
+    const bookStub = { id: pdfBookId, format: 'PDF' as const } as unknown as Parameters<typeof findNextSpeakableUnit>[0];
+    const found = await findNextSpeakableUnit(bookStub, 8, 9);
+    expect(found).toEqual({
+      unitNumber: 8,
+      text: 'My Story. On the final day of my sophomore year...',
+    });
+
+    // Even if starting on an empty page 7 inside a range [7..9], it skips safely to page 8
+    const skipped = await findNextSpeakableUnit(bookStub, 7, 9);
+    expect(skipped?.unitNumber).toBe(8);
   });
 });

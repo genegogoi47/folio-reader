@@ -25,7 +25,7 @@ import type { Book } from '../../types/book';
 import type { StructuredPdfPage } from '../../core/pdf/chapterDetection';
 import { renderHighlightedText } from '../../core/pdf/highlightText';
 import { buildReflowBlocks } from '../../core/pdf/reflow';
-import { extractPdfContentsLinks, mergePdfNavigationEntries, type PdfOutlineEntry } from '../../core/pdf/pdfImport';
+import { extractPdfContentsLinks, resolveVerifiedPdfNavigation, type PdfOutlineEntry } from '../../core/pdf/pdfImport';
 import {
   deleteAnnotation,
   deleteBookmark,
@@ -140,7 +140,7 @@ export function PdfReader({ book, onClose, onProgress, onToast, onListenPage }: 
         if (cancelled) return;
         setPageTexts(stored.pageTexts ?? []);
         setStructuredPages(stored.structuredPages ?? []);
-        setOutline(mergePdfNavigationEntries(stored.outline ?? [], contentsLinks));
+        setOutline(resolveVerifiedPdfNavigation(stored.outline ?? [], contentsLinks, stored.pageTexts ?? []));
         setPdf(documentProxy);
         setPageCount(documentProxy.numPages);
         setPageNumber(Math.max(1, Math.min(documentProxy.numPages, book.lastPage ?? 1)));

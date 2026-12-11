@@ -24,7 +24,6 @@ export function Sidebar({ active, onNavigate }: Props) {
           <button key={id} className={`nav-item ${active === id ? 'is-active' : ''}`} onClick={() => onNavigate(id)}>
             <Icon size={19} strokeWidth={1.7} />
             <span>{label}</span>
-            {id === 'listen' && <span className="nav-count">03</span>}
           </button>
         ))}
       </nav>

@@ -5,7 +5,9 @@ import { DiscoverPage } from '../features/discover/DiscoverPage';
 import { ImportDialog } from '../features/import/ImportDialog';
 import { LibraryPage } from '../features/library/LibraryPage';
 import { AudioMiniPlayer } from '../features/listen/AudioMiniPlayer';
+import { BookListenPage } from '../features/listen/BookListenPage';
 import { ListenPage } from '../features/listen/ListenPage';
+import { ListeningSettingsModal } from '../features/listen/ListeningSettingsModal';
 import { ProfilePage } from '../features/profile/ProfilePage';
 import { MobileNav } from '../components/layout/MobileNav';
 import { Sidebar, type View } from '../components/layout/Sidebar';
@@ -14,14 +16,21 @@ import type { Book } from '../types/book';
 import { encodePcmToMp3 } from '../core/audio/mp3Encoder';
 import { buildBookAudioQueue } from '../core/audio/audioQueue';
 import {
-  detectPhononCapabilities,
-  generateNarrationPcm,
-  PHONON_VOICES,
-  splitTextForTts,
-  type TtsBackend,
-} from '../core/audio/phononAdapter';
+  findNextSpeakableUnit,
+  loadBookListenCatalogue,
+  type ListenChapter,
+} from '../core/audio/bookChapters';
 import {
-  deleteAudioSegment,
+  CURATED_ENGLISH_VOICES,
+  generateNarrationPcm,
+  loadPerformanceMode,
+  loadSelectedVoice,
+  savePerformanceMode,
+  saveSelectedVoice,
+  type ListeningPerformanceMode,
+} from '../core/audio/phononAdapter';
+import { splitSentencesForReadAlong, type ReadAlongCue } from '../core/audio/readAlong';
+import {
   getAllAudioSegments,
   saveAudioSegment,
   updateAudioPosition,
@@ -45,9 +54,13 @@ export default function App() {
   const [activeAudio, setActiveAudio] = useState<StoredAudioSegment | null>(null);
   const [audioAutoPlay, setAudioAutoPlay] = useState(true);
   const [generatingAudio, setGeneratingAudio] = useState<string | null>(null);
-  const [selectedVoice, setSelectedVoice] = useState(PHONON_VOICES[0].id);
-  const [selectedBackend, setSelectedBackend] = useState<TtsBackend>(() => detectPhononCapabilities().recommendedBackend);
+  const [selectedVoice, setSelectedVoice] = useState(() => loadSelectedVoice());
+  const [performanceMode, setPerformanceMode] = useState<ListeningPerformanceMode>(() => loadPerformanceMode());
+  const [listeningSettingsOpen, setListeningSettingsOpen] = useState(false);
+  const [listenBook, setListenBook] = useState<Book | null>(null);
+  const [activeBookChapters, setActiveBookChapters] = useState<ListenChapter[]>([]);
   const ttsAbortRef = useRef<AbortController | null>(null);
+  const slowWarnedRef = useRef(false);
   const books = useMemo(() => [...importedBooks, ...sampleBooks], [importedBooks]);
 
   const showToast = useCallback((message: string) => {
@@ -97,44 +110,110 @@ export default function App() {
     setReadingBook(book);
   }, [showToast]);
 
-  const handleListenUnit = useCallback(async (book: Book, unitNumber: number, text: string) => {
-    const locator = `${book.format === 'PDF' ? 'page' : 'section'}:${unitNumber}`;
-    const existing = audioSegments.find((s) => s.bookId === book.id && s.locator === locator && s.voiceId === selectedVoice);
+  const prepareAndPlayUnit = useCallback(async (
+    book: Book,
+    unitNumber: number,
+    chapterTitle?: string,
+    providedText?: string,
+    autoPlayNow = true,
+    chapterEndUnit?: number,
+  ) => {
+    let targetUnit = unitNumber;
+    let text = providedText;
+    if (text === undefined) {
+      const boundEnd = chapterEndUnit ?? unitNumber;
+      const found = await findNextSpeakableUnit(book, unitNumber, boundEnd);
+      if (!found) {
+        if (autoPlayNow) showToast('No readable text was found in this section.');
+        return null;
+      }
+      targetUnit = found.unitNumber;
+      text = found.text;
+    }
+
+    const locator = `${book.format === 'PDF' ? 'page' : 'section'}:${targetUnit}`;
+    const existing = audioSegments.find(
+      (s) => s.bookId === book.id && s.locator === locator && s.voiceId === selectedVoice,
+    );
     if (existing) {
-      setActiveAudio(existing);
-      showToast(`Playing saved audio for ${existing.sectionLabel}.`);
-      return;
+      if (autoPlayNow) {
+        setAudioAutoPlay(true);
+        setActiveAudio(existing);
+        try { window.localStorage.setItem('folio-last-audio-id', existing.id); } catch { /* ignore */ }
+        const maxUnit = chapterEndUnit ?? book.pageCount ?? 0;
+        if (targetUnit + 1 <= maxUnit) {
+          void prepareAndPlayUnit(book, targetUnit + 1, chapterTitle, undefined, false, chapterEndUnit).catch(() => undefined);
+        }
+      }
+      return existing;
     }
-    const chunks = splitTextForTts(text);
+
+    const chunks = splitSentencesForReadAlong(text);
     if (!chunks.length) {
-      showToast('No readable text on this page to narrate.');
-      return;
+      if (autoPlayNow) showToast('No readable text was found in this section.');
+      return null;
     }
-    ttsAbortRef.current?.abort();
+
+    if (autoPlayNow) {
+      ttsAbortRef.current?.abort();
+    }
     const controller = new AbortController();
-    ttsAbortRef.current = controller;
-    setGeneratingAudio(`Loading Phonon 31M (${selectedBackend})…`);
+    if (autoPlayNow) {
+      ttsAbortRef.current = controller;
+      setGeneratingAudio('Getting your chapter ready…');
+    }
+
     try {
       const pcmChunks: Float32Array[] = [];
+      const cues: ReadAlongCue[] = [];
       let sampleRate = 24000;
+      let totalRtf = 0;
+      let sampleOffset = 0;
+
       for (let i = 0; i < chunks.length; i += 1) {
-        if (controller.signal.aborted) throw new Error('Audio generation cancelled.');
+        if (controller.signal.aborted) throw new Error('Audio preparation cancelled.');
         const pcm = await generateNarrationPcm(chunks[i], {
           voiceId: selectedVoice,
-          backend: selectedBackend,
+          mode: performanceMode,
           signal: controller.signal,
-          onDownloadProgress: (p) => {
-            const pct = p.total ? ` ${Math.round((p.loaded / p.total) * 100)}%` : '';
-            setGeneratingAudio(p.cached ? `Loading cached ${p.file}…` : `Downloading Phonon 31M (${p.file}${pct})…`);
+          onSetupProgress: (p) => {
+            if (!autoPlayNow) return;
+            if (!p.cached && p.file === 'weights') {
+              const pct = p.total ? ` ${Math.round((p.loaded / p.total) * 100)}%` : '';
+              setGeneratingAudio(`Setting up your listening experience… (one-time download${pct})`);
+            } else {
+              setGeneratingAudio('Preparing audio…');
+            }
           },
-          onChunkGenerated: (count) => {
-            setGeneratingAudio(`Synthesizing speech · section ${i + 1}/${chunks.length} (${count} frames)…`);
+          onChunkGenerated: () => {
+            if (autoPlayNow) {
+              setGeneratingAudio(
+                chunks.length > 1
+                  ? `Preparing audio (${i + 1} of ${chunks.length})…`
+                  : 'Preparing audio…',
+              );
+            }
           },
         });
         sampleRate = pcm.sampleRate;
+        totalRtf += pcm.realTimeFactor;
+        cues.push({
+          text: chunks[i],
+          startSeconds: sampleOffset / sampleRate,
+          endSeconds: (sampleOffset + pcm.samples.length) / sampleRate,
+        });
+        sampleOffset += pcm.samples.length;
         pcmChunks.push(pcm.samples);
       }
-      if (controller.signal.aborted) throw new Error('Audio generation cancelled.');
+
+      if (controller.signal.aborted) throw new Error('Audio preparation cancelled.');
+
+      const avgRtf = totalRtf / Math.max(1, chunks.length);
+      if (autoPlayNow && avgRtf < 0.85 && performanceMode !== 'speed' && !slowWarnedRef.current) {
+        slowWarnedRef.current = true;
+        showToast('Audio is taking a little longer to prepare on this device. Try Prioritize speed.');
+      }
+
       const totalLen = pcmChunks.reduce((sum, c) => sum + c.length, 0);
       const merged = new Float32Array(totalLen);
       let offset = 0;
@@ -142,19 +221,28 @@ export default function App() {
         merged.set(c, offset);
         offset += c.length;
       }
-      pcmChunks.length = 0; // Release intermediate PCM chunks before MP3 encoding
-      if (controller.signal.aborted) throw new Error('Audio generation cancelled.');
-      setGeneratingAudio('Encoding 64 kbps MP3 in worker…');
+      pcmChunks.length = 0;
+
+      if (controller.signal.aborted) throw new Error('Audio preparation cancelled.');
+      if (autoPlayNow) setGeneratingAudio('Finishing up…');
+
       const { blob, durationSeconds } = await encodePcmToMp3(merged, sampleRate, 64);
+      const voiceMeta = CURATED_ENGLISH_VOICES.find((v) => v.id === selectedVoice);
       const segment: StoredAudioSegment = {
         id: crypto.randomUUID(),
         bookId: book.id,
         bookTitle: book.title,
         bookAuthor: book.author,
         locator,
-        sectionLabel: `${book.format === 'PDF' ? 'Page' : 'Section'} ${unitNumber}`,
+        unitNumber: targetUnit,
+        totalUnits: book.pageCount,
+        sectionLabel: `${book.format === 'PDF' ? 'Page' : 'Section'} ${targetUnit}`,
+        chapterTitle: chapterTitle ?? `${book.format === 'PDF' ? 'Page' : 'Section'} ${targetUnit}`,
         textExcerpt: text.slice(0, 140),
+        sourceText: text,
+        cues,
         voiceId: selectedVoice,
+        voiceLabel: voiceMeta?.name.replace(/\s*\(Default\)/, '') ?? selectedVoice,
         bitrateKbps: 64,
         durationSeconds,
         mp3Blob: blob,
@@ -162,16 +250,28 @@ export default function App() {
       };
       await saveAudioSegment(segment);
       setAudioSegments((prev) => [segment, ...prev]);
-      setAudioAutoPlay(true);
-      setActiveAudio(segment);
-      try { window.localStorage.setItem('folio-last-audio-id', segment.id); } catch { /* ignore */ }
-      showToast('Audio saved offline and ready to play.');
+
+      if (autoPlayNow) {
+        setAudioAutoPlay(true);
+        setActiveAudio(segment);
+        try { window.localStorage.setItem('folio-last-audio-id', segment.id); } catch { /* ignore */ }
+        // Silently pre-buffer the next page/section only within the current chapter boundary.
+        const maxUnit = chapterEndUnit ?? book.pageCount ?? 0;
+        if (targetUnit + 1 <= maxUnit) {
+          void prepareAndPlayUnit(book, targetUnit + 1, chapterTitle, undefined, false, chapterEndUnit).catch(() => undefined);
+        }
+      }
+      return segment;
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Could not generate audio.');
+      if (autoPlayNow) {
+        const msg = err instanceof Error ? err.message : '';
+        showToast(/cancel/i.test(msg) ? 'Audio preparation cancelled.' : 'Unable to prepare this section. Try again.');
+      }
+      return null;
     } finally {
-      setGeneratingAudio(null);
+      if (autoPlayNow) setGeneratingAudio(null);
     }
-  }, [audioSegments, selectedBackend, selectedVoice, showToast]);
+  }, [audioSegments, performanceMode, selectedVoice, showToast]);
 
   const handleReadingProgress = useCallback((updatedBook: Book) => {
     setImportedBooks((current) =>
@@ -201,21 +301,46 @@ export default function App() {
   }, [readingBook?.id, showToast]);
 
   const handleListenBookFromDetails = useCallback((book: Book) => {
-    const existing = audioSegments.find((s) => s.bookId === book.id);
+    setListenBook(book);
+    setActiveView('listen');
+  }, []);
+
+  const handleOpenBookToListen = useCallback(async (book: Book) => {
+    setListenBook(book);
+    const { chapters } = await loadBookListenCatalogue(book);
+    setActiveBookChapters(chapters);
+  }, []);
+
+  const handleContinueBook = useCallback(async (book: Book) => {
+    const bookQueue = buildBookAudioQueue(audioSegments, book.id);
+    const existing = bookQueue.find((s) => (s.lastPositionSeconds ?? 0) > 1) ?? bookQueue[0];
+    const { chapters } = await loadBookListenCatalogue(book);
+    setActiveBookChapters(chapters);
     if (existing) {
+      setAudioAutoPlay(true);
       setActiveAudio(existing);
-      setActiveView('listen');
-    } else {
-      handleOpenBook(book);
-      showToast('Open any page and tap the headphones icon to narrate.');
+      try { window.localStorage.setItem('folio-last-audio-id', existing.id); } catch { /* ignore */ }
+    } else if (chapters[0]) {
+      void prepareAndPlayUnit(book, chapters[0].startUnit, chapters[0].title, undefined, true, chapters[0].endUnit);
     }
-  }, [audioSegments, handleOpenBook, showToast]);
+  }, [audioSegments, prepareAndPlayUnit]);
 
   const activeQueue = useMemo(
     () => (activeAudio ? buildBookAudioQueue(audioSegments, activeAudio.bookId) : []),
     [activeAudio, audioSegments],
   );
   const activeAudioIndex = activeAudio ? activeQueue.findIndex((s) => s.id === activeAudio.id) : -1;
+  const activeAudioBook = activeAudio ? books.find((b) => b.id === activeAudio.bookId) : undefined;
+  const activeUnitNumber = activeAudio ? Number(activeAudio.locator.match(/:(\d+)$/)?.[1] ?? 0) : 0;
+  const activeChapterIndex = activeBookChapters.findIndex(
+    (c) => activeUnitNumber >= c.startUnit && activeUnitNumber <= c.endUnit,
+  );
+  const activeChapter = activeChapterIndex >= 0 ? activeBookChapters[activeChapterIndex] : undefined;
+
+  useEffect(() => {
+    if (!activeAudioBook) return;
+    void loadBookListenCatalogue(activeAudioBook).then((res) => setActiveBookChapters(res.chapters));
+  }, [activeAudioBook?.id]);
 
   const selectAudioSegment = useCallback((seg: StoredAudioSegment | null) => {
     setAudioAutoPlay(true);
@@ -226,30 +351,75 @@ export default function App() {
     } catch { /* ignore */ }
   }, []);
 
+  const handleUnitEnded = useCallback(() => {
+    if (!activeAudio || !activeAudioBook) return;
+    const endBound = activeChapter?.endUnit ?? activeAudioBook.pageCount ?? activeUnitNumber;
+    if (activeUnitNumber > 0 && activeUnitNumber < endBound) {
+      void prepareAndPlayUnit(
+        activeAudioBook,
+        activeUnitNumber + 1,
+        activeChapter?.title,
+        undefined,
+        true,
+        endBound,
+      );
+      return;
+    }
+    if (activeChapter) {
+      showToast(`Finished “${activeChapter.title}”.`);
+    }
+  }, [activeAudio, activeAudioBook, activeChapter, activeUnitNumber, prepareAndPlayUnit, showToast]);
+
+  const handlePrevChapter = useCallback(() => {
+    if (activeAudioBook && activeChapterIndex > 0) {
+      const prevCh = activeBookChapters[activeChapterIndex - 1];
+      void prepareAndPlayUnit(activeAudioBook, prevCh.startUnit, prevCh.title, undefined, true, prevCh.endUnit);
+      return;
+    }
+    if (activeAudioIndex > 0) selectAudioSegment(activeQueue[activeAudioIndex - 1]);
+  }, [activeAudioBook, activeAudioIndex, activeBookChapters, activeChapterIndex, activeQueue, prepareAndPlayUnit, selectAudioSegment]);
+
+  const handleNextChapter = useCallback(() => {
+    if (activeAudioBook && activeChapterIndex >= 0 && activeChapterIndex < activeBookChapters.length - 1) {
+      const nextCh = activeBookChapters[activeChapterIndex + 1];
+      void prepareAndPlayUnit(activeAudioBook, nextCh.startUnit, nextCh.title, undefined, true, nextCh.endUnit);
+      return;
+    }
+    if (activeAudioIndex >= 0 && activeAudioIndex < activeQueue.length - 1) {
+      selectAudioSegment(activeQueue[activeAudioIndex + 1]);
+    }
+  }, [activeAudioBook, activeAudioIndex, activeBookChapters, activeChapterIndex, activeQueue, prepareAndPlayUnit, selectAudioSegment]);
+
   return (
     <div className={`app-shell ${isDark ? 'theme-dark' : ''}`}>
-      <Sidebar active={activeView} onNavigate={setActiveView}/>
+      <Sidebar active={activeView} onNavigate={(v) => { if (v !== 'listen') setListenBook(null); setActiveView(v); }}/>
       <main className="main-panel">
         <div className="topbar">
           <div className="topbar-breadcrumb"><span>YOUR SPACE</span><span className="breadcrumb-slash">/</span><strong>{activeView.toUpperCase()}</strong></div>
           <div className="topbar-actions"><span className="privacy-note"><span/> YOUR PRIVATE LIBRARY</span><button className="icon-button" onClick={() => setIsDark((value) => !value)} aria-label={isDark ? 'Switch to light appearance' : 'Switch to dark appearance'}>{isDark ? <Sun size={18}/> : <Moon size={18}/>}</button><button className="avatar-button" onClick={() => setActiveView('profile')} aria-label="Open profile">G</button></div>
         </div>
         {activeView === 'library' && <LibraryPage books={books} onImport={() => setImportOpen(true)} onOpenBook={setSelectedBook} onToast={showToast}/>}
-        {activeView === 'listen' && (
+        {activeView === 'listen' && !listenBook && (
           <ListenPage
+            books={books}
             segments={audioSegments}
             activeSegment={activeAudio}
-            generatingStatus={generatingAudio}
-            onPlaySegment={(seg) => selectAudioSegment(seg)}
-            onDeleteSegment={(id) => {
-              void deleteAudioSegment(id);
-              setAudioSegments((prev) => prev.filter((s) => s.id !== id));
-              if (activeAudio?.id === id) selectAudioSegment(null);
+            onSelectBook={(b) => void handleOpenBookToListen(b)}
+            onContinueBook={(b) => void handleContinueBook(b)}
+            onOpenSettings={() => setListeningSettingsOpen(true)}
+          />
+        )}
+        {activeView === 'listen' && listenBook && (
+          <BookListenPage
+            book={listenBook}
+            bookSegments={audioSegments.filter((s) => s.bookId === listenBook.id)}
+            activeSegment={activeAudio}
+            onBack={() => setListenBook(null)}
+            onOpenSettings={() => setListeningSettingsOpen(true)}
+            onPlayChapter={(b, ch, allCh) => {
+              setActiveBookChapters(allCh);
+              void prepareAndPlayUnit(b, ch.startUnit, ch.title, undefined, true, ch.endUnit);
             }}
-            selectedVoice={selectedVoice}
-            onSelectVoice={setSelectedVoice}
-            selectedBackend={selectedBackend}
-            onSelectBackend={setSelectedBackend}
           />
         )}
         {activeView === 'profile' && (
@@ -261,7 +431,7 @@ export default function App() {
         )}
         {activeView === 'discover' && <DiscoverPage />}
       </main>
-      <MobileNav active={activeView} onNavigate={setActiveView}/>
+      <MobileNav active={activeView} onNavigate={(v) => { if (v !== 'listen') setListenBook(null); setActiveView(v); }}/>
       <ImportDialog open={importOpen} onClose={() => setImportOpen(false)} onImported={handleImported}/>
       <BookDetailsDialog
         book={selectedBook}
@@ -270,24 +440,54 @@ export default function App() {
         onListenBook={handleListenBookFromDetails}
         onDeleteBook={(b) => void handleDeleteBook(b)}
       />
+      <ListeningSettingsModal
+        open={listeningSettingsOpen}
+        onClose={() => setListeningSettingsOpen(false)}
+        selectedVoice={selectedVoice}
+        onSelectVoice={(v) => {
+          setSelectedVoice(v);
+          saveSelectedVoice(v);
+          showToast('Voice updated for newly prepared chapters.');
+        }}
+        performanceMode={performanceMode}
+        onChangePerformance={(m) => {
+          setPerformanceMode(m);
+          savePerformanceMode(m);
+        }}
+        onToast={showToast}
+      />
       {readingBook && readingBook.format === 'PDF' && (
         <Suspense fallback={<div className="pdf-reader-fallback" role="status">Opening your reader…</div>}>
-          <PdfReader book={readingBook} onClose={() => setReadingBook(null)} onProgress={handleReadingProgress} onToast={showToast} onListenPage={(b, p, t) => void handleListenUnit(b, p, t)}/>
+          <PdfReader book={readingBook} onClose={() => setReadingBook(null)} onProgress={handleReadingProgress} onToast={showToast} onListenPage={(b, p, t) => void prepareAndPlayUnit(b, p, undefined, t, true)}/>
         </Suspense>
       )}
       {readingBook && readingBook.format !== 'PDF' && (
         <Suspense fallback={<div className="pdf-reader-fallback" role="status">Opening your reader…</div>}>
-          <TextBookReader book={readingBook} onClose={() => setReadingBook(null)} onProgress={handleReadingProgress} onToast={showToast} onListenSection={(b, s, t) => void handleListenUnit(b, s, t)}/>
+          <TextBookReader book={readingBook} onClose={() => setReadingBook(null)} onProgress={handleReadingProgress} onToast={showToast} onListenSection={(b, s, t) => void prepareAndPlayUnit(b, s, undefined, t, true)}/>
         </Suspense>
       )}
       <AudioMiniPlayer
         segment={activeAudio}
+        book={activeAudioBook}
+        chapters={activeBookChapters}
         autoPlay={audioAutoPlay}
-        hasPrev={activeAudioIndex > 0}
-        hasNext={activeAudioIndex >= 0 && activeAudioIndex < activeQueue.length - 1}
-        onPrev={() => { if (activeAudioIndex > 0) selectAudioSegment(activeQueue[activeAudioIndex - 1]); }}
-        onNext={() => { if (activeAudioIndex >= 0 && activeAudioIndex < activeQueue.length - 1) selectAudioSegment(activeQueue[activeAudioIndex + 1]); }}
-        onEnded={() => { if (activeAudioIndex >= 0 && activeAudioIndex < activeQueue.length - 1) selectAudioSegment(activeQueue[activeAudioIndex + 1]); }}
+        hasPrev={activeChapterIndex > 0 || activeAudioIndex > 0}
+        hasNext={
+          (activeChapterIndex >= 0 && activeChapterIndex < activeBookChapters.length - 1) ||
+          (activeAudioIndex >= 0 && activeAudioIndex < activeQueue.length - 1)
+        }
+        onPrev={handlePrevChapter}
+        onNext={handleNextChapter}
+        onEnded={handleUnitEnded}
+        onOpenSettings={() => setListeningSettingsOpen(true)}
+        onSelectChapter={(ch) => {
+          if (activeAudioBook) {
+            void prepareAndPlayUnit(activeAudioBook, ch.startUnit, ch.title, undefined, true, ch.endUnit);
+          }
+        }}
+        onOpenInReader={(targetBook, unitNum) => {
+          setReadingBook({ ...targetBook, lastPage: unitNum });
+        }}
         onSavePosition={(id, sec) => {
           void updateAudioPosition(id, sec).catch(() => undefined);
           setAudioSegments((prev) => prev.map((s) => (s.id === id ? { ...s, lastPositionSeconds: sec } : s)));

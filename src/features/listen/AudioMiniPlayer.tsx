@@ -1,9 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
-import { Moon, Pause, Play, RotateCcw, RotateCw, SkipBack, SkipForward, X } from 'lucide-react';
+import { Headphones, Pause, Play, X } from 'lucide-react';
+import type { ListenChapter } from '../../core/audio/bookChapters';
 import type { StoredAudioSegment } from '../../core/storage/audioLibrary';
+import type { Book } from '../../types/book';
+import { NowPlayingModal } from './NowPlayingModal';
 
 type Props = {
   segment: StoredAudioSegment | null;
+  book?: Book;
+  chapters?: ListenChapter[];
   autoPlay?: boolean;
   hasPrev?: boolean;
   hasNext?: boolean;
@@ -13,10 +18,18 @@ type Props = {
   onClose: () => void;
   onEnded?: () => void;
   onError?: (message: string) => void;
+  onOpenSettings: () => void;
+  onSelectChapter?: (chapter: ListenChapter) => void;
+  onOpenInReader?: (book: Book, unitNumber: number) => void;
 };
+
+const SPEEDS = [0.8, 1, 1.25, 1.5, 1.75, 2];
+const SLEEP_OPTIONS = [0, 15, 30, 45, 60];
 
 export function AudioMiniPlayer({
   segment,
+  book,
+  chapters = [],
   autoPlay = true,
   hasPrev = false,
   hasNext = false,
@@ -26,6 +39,9 @@ export function AudioMiniPlayer({
   onClose,
   onEnded,
   onError,
+  onOpenSettings,
+  onSelectChapter,
+  onOpenInReader,
 }: Props) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const onPrevRef = useRef(onPrev);
@@ -39,6 +55,7 @@ export function AudioMiniPlayer({
   onSaveRef.current = onSavePosition;
   onErrorRef.current = onError;
 
+  const [expanded, setExpanded] = useState(false);
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState(1);
   const [currentTime, setCurrentTime] = useState(0);
@@ -48,7 +65,7 @@ export function AudioMiniPlayer({
   useEffect(() => {
     if (!segment) return;
     if (!(segment.mp3Blob instanceof Blob) || segment.mp3Blob.size === 0) {
-      onErrorRef.current?.('This audio file is missing or damaged.');
+      onErrorRef.current?.('This audio section is unavailable.');
       return;
     }
 
@@ -87,7 +104,7 @@ export function AudioMiniPlayer({
     };
     const handleAudioErr = () => {
       setPlaying(false);
-      onErrorRef.current?.('Could not play this audio segment.');
+      onErrorRef.current?.('Could not play this section.');
     };
 
     audio.addEventListener('play', onPlay);
@@ -99,14 +116,14 @@ export function AudioMiniPlayer({
 
     if ('mediaSession' in navigator) {
       navigator.mediaSession.metadata = new MediaMetadata({
-        title: segment.sectionLabel,
+        title: segment.chapterTitle ?? segment.sectionLabel,
         artist: segment.bookAuthor,
         album: segment.bookTitle,
       });
       navigator.mediaSession.setActionHandler('play', () => void audio.play());
       navigator.mediaSession.setActionHandler('pause', () => audio.pause());
       navigator.mediaSession.setActionHandler('seekbackward', () => { audio.currentTime = Math.max(0, audio.currentTime - 15); });
-      navigator.mediaSession.setActionHandler('seekforward', () => { audio.currentTime = Math.min(audio.duration || 0, audio.currentTime + 15); });
+      navigator.mediaSession.setActionHandler('seekforward', () => { audio.currentTime = Math.min(audio.duration || 0, audio.currentTime + 30); });
       navigator.mediaSession.setActionHandler('seekto', (details) => {
         if (typeof details.seekTime === 'number') {
           audio.currentTime = Math.max(0, Math.min(audio.duration || 0, details.seekTime));
@@ -153,63 +170,92 @@ export function AudioMiniPlayer({
 
   if (!segment) return null;
 
-  const formatTime = (sec: number) => {
-    const s = Math.max(0, Math.floor(sec));
-    const m = Math.floor(s / 60);
-    const r = s % 60;
-    return `${m}:${r.toString().padStart(2, '0')}`;
+  const total = Math.max(1, duration || segment.durationSeconds);
+  const progressPct = Math.min(100, Math.round((currentTime / total) * 100));
+  const unitNumber = segment.unitNumber ?? (Number(segment.locator.match(/:(\d+)$/)?.[1] ?? 0) || undefined);
+  const miniLocation = unitNumber
+    ? `${segment.chapterTitle ?? segment.sectionLabel} · ${book?.format === 'PDF' ? `PDF page ${unitNumber}` : `Section ${unitNumber}`}`
+    : (segment.chapterTitle ?? segment.sectionLabel);
+
+  const togglePlay = () => {
+    const a = audioRef.current;
+    if (a) void (a.paused ? a.play() : a.pause());
   };
 
   return (
-    <div className="audio-mini-player" role="region" aria-label="Audiobook player">
-      <div className="audio-mini-player__info">
-        <strong title={`${segment.bookTitle} · ${segment.sectionLabel}`}>{segment.bookTitle} · {segment.sectionLabel}</strong>
-        <span>{formatTime(currentTime)} / {formatTime(duration || segment.durationSeconds)} · {segment.bitrateKbps} kbps MP3</span>
-      </div>
-      <div className="audio-mini-player__controls">
-        {hasPrev && onPrev && (
-          <button className="audio-mini-player__btn" onClick={onPrev} aria-label="Previous track" title="Previous">
-            <SkipBack size={14} />
+    <>
+      <div
+        className="audio-mini-player"
+        role="region"
+        aria-label="Mini audiobook player"
+        onClick={() => setExpanded(true)}
+      >
+        <div className="audio-mini-player__cover">
+          {book?.coverImageUrl ? (
+            <img src={book.coverImageUrl} alt="" />
+          ) : (
+            <Headphones size={16} />
+          )}
+        </div>
+        <div className="audio-mini-player__info">
+          <strong>{segment.bookTitle}</strong>
+          <span>{miniLocation}</span>
+          <div className="audio-mini-player__bar"><span style={{ width: `${progressPct}%` }} /></div>
+        </div>
+        <div className="audio-mini-player__controls" onClick={(e) => e.stopPropagation()}>
+          <button
+            className="audio-mini-player__btn audio-mini-player__btn--play"
+            onClick={togglePlay}
+            aria-label={playing ? 'Pause' : 'Play'}
+          >
+            {playing ? <Pause size={16} /> : <Play size={16} />}
           </button>
-        )}
-        <button className="audio-mini-player__btn" onClick={() => { if (audioRef.current) audioRef.current.currentTime = Math.max(0, audioRef.current.currentTime - 15); }} aria-label="Rewind 15 seconds" title="Rewind 15s">
-          <RotateCcw size={15} />
-        </button>
-        <button className="audio-mini-player__btn audio-mini-player__btn--play" onClick={() => { const a = audioRef.current; if (a) void (a.paused ? a.play() : a.pause()); }} aria-label={playing ? 'Pause' : 'Play'}>
-          {playing ? <Pause size={16} /> : <Play size={16} />}
-        </button>
-        <button className="audio-mini-player__btn" onClick={() => { const a = audioRef.current; if (a) a.currentTime = Math.min(a.duration || 0, a.currentTime + 15); }} aria-label="Forward 15 seconds" title="Forward 15s">
-          <RotateCw size={15} />
-        </button>
-        {hasNext && onNext && (
-          <button className="audio-mini-player__btn" onClick={onNext} aria-label="Next track" title="Next">
-            <SkipForward size={14} />
+          <button
+            className="audio-mini-player__btn"
+            onClick={() => { setExpanded(false); onClose(); }}
+            aria-label="Close player"
+          >
+            <X size={15} />
           </button>
-        )}
-        <button className="audio-mini-player__btn" onClick={() => setSpeed((s) => (s >= 2 ? 1 : Number((s + 0.25).toFixed(2))))} aria-label={`Playback speed ${speed}x`} title="Playback speed">
-          {speed}x
-        </button>
-        <button className="audio-mini-player__btn" onClick={() => setSleepMinutes((m) => (m === 0 ? 15 : m === 15 ? 30 : 0))} aria-label={sleepMinutes > 0 ? `Sleep timer ${sleepMinutes} minutes` : 'Set sleep timer'} title="Sleep timer">
-          <Moon size={13} /> {sleepMinutes > 0 ? `${sleepMinutes}m` : ''}
-        </button>
-        <button className="audio-mini-player__btn" onClick={onClose} aria-label="Close player">
-          <X size={15} />
-        </button>
+        </div>
       </div>
-      <input
-        className="audio-mini-player__seek"
-        type="range"
-        aria-label="Seek audio position"
-        min={0}
-        max={Math.max(1, duration || segment.durationSeconds)}
-        step={0.1}
-        value={currentTime}
-        onChange={(e) => {
-          const next = Number(e.target.value);
-          setCurrentTime(next);
-          if (audioRef.current) audioRef.current.currentTime = next;
+
+      <NowPlayingModal
+        open={expanded}
+        onClose={() => setExpanded(false)}
+        segment={segment}
+        book={book}
+        chapters={chapters}
+        playing={playing}
+        currentTime={currentTime}
+        duration={duration}
+        speed={speed}
+        sleepMinutes={sleepMinutes}
+        hasPrev={hasPrev}
+        hasNext={hasNext}
+        onTogglePlay={togglePlay}
+        onSeek={(sec) => {
+          setCurrentTime(sec);
+          if (audioRef.current) audioRef.current.currentTime = sec;
         }}
+        onRewind15={() => { if (audioRef.current) audioRef.current.currentTime = Math.max(0, audioRef.current.currentTime - 15); }}
+        onForward30={() => { if (audioRef.current) audioRef.current.currentTime = Math.min(total, audioRef.current.currentTime + 30); }}
+        onPrev={() => onPrevRef.current?.()}
+        onNext={() => onNextRef.current?.()}
+        onCycleSpeed={() => setSpeed((s) => SPEEDS[(SPEEDS.indexOf(s) + 1) % SPEEDS.length] ?? 1)}
+        onCycleSleep={() => setSleepMinutes((m) => SLEEP_OPTIONS[(SLEEP_OPTIONS.indexOf(m) + 1) % SLEEP_OPTIONS.length] ?? 0)}
+        onOpenSettings={onOpenSettings}
+        onSelectChapter={onSelectChapter}
+        onOpenInReader={
+          book && unitNumber && onOpenInReader
+            ? () => {
+                setExpanded(false);
+                onOpenInReader(book, unitNumber);
+              }
+            : undefined
+        }
+        onClosePlayer={() => { setExpanded(false); onClose(); }}
       />
-    </div>
+    </>
   );
 }

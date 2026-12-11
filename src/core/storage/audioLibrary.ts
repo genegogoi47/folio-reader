@@ -1,12 +1,21 @@
+import type { ReadAlongCue } from '../audio/readAlong';
+
 export type StoredAudioSegment = {
   id: string;
   bookId: string;
   bookTitle: string;
   bookAuthor: string;
   locator: string;
+  unitNumber?: number;
+  totalUnits?: number;
+  chapterId?: string;
   sectionLabel: string;
+  chapterTitle?: string;
   textExcerpt: string;
+  sourceText?: string;
+  cues?: ReadAlongCue[];
   voiceId: string;
+  voiceLabel?: string;
   bitrateKbps: number;
   durationSeconds: number;
   lastPositionSeconds?: number;

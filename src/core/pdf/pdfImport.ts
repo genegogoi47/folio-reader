@@ -445,7 +445,129 @@ function titlesReferToSameEntry(a: string, b: string): boolean {
   const strippedA = stripLeadingChapterPrefix(normA);
   const strippedB = stripLeadingChapterPrefix(normB);
   if (strippedA.length >= 4 && strippedA === strippedB) return true;
+  // Handle colon/dash-separated titles like "Introduction: My Story" vs "My Story" or "Introduction"
+  const shorter = strippedA.length <= strippedB.length ? strippedA : strippedB;
+  const longer = strippedA.length <= strippedB.length ? strippedB : strippedA;
+  if (shorter.length >= 6 && new RegExp(`(?:^|\\s)${shorter.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:\\s|$)`).test(longer)) {
+    return true;
+  }
   return false;
+}
+
+function extractTitleSearchTerms(title: string): string[] {
+  const full = stripLeadingChapterPrefix(normaliseNavigationTitle(title));
+  const parts = title
+    .split(/[:—–-]/)
+    .map((p) => stripLeadingChapterPrefix(normaliseNavigationTitle(p)))
+    .filter((p) => p.length >= 5);
+  const terms = new Set<string>();
+  if (full.length >= 5) terms.add(full);
+  for (const p of parts) terms.add(p);
+  return Array.from(terms);
+}
+
+function pageHeadingMatchesTitle(pageText: string, terms: string[]): boolean {
+  if (!pageText || !terms.length) return false;
+  const head = normaliseNavigationTitle(pageText.slice(0, 500));
+  if (!head) return false;
+  return terms.some((term) => head.includes(term));
+}
+
+/**
+ * Verify PDF navigation destinations against extracted page text.
+ * If an outline entry points to an empty/cover/title page or a contents page that does not match
+ * its heading while a nearby narrative page clearly begins with that heading,
+ * resolve to the verified physical PDF page number (1-based).
+ */
+export function verifyNavigationDestinations(
+  entries: PdfOutlineEntry[],
+  pageTexts: string[],
+  contentsSourcePages: Set<number> = new Set(),
+): PdfOutlineEntry[] {
+  if (!entries.length || !pageTexts.length) return entries;
+
+  const isContentsPage = (pageNum: number, text: string): boolean => {
+    if (contentsSourcePages.has(pageNum)) return true;
+    if (isLikelyContentsStart(text)) return true;
+    // Also skip immediate continuation of a Contents page if it has many short title-only lines
+    if (pageNum > 1 && isLikelyContentsStart(pageTexts[pageNum - 2] ?? '')) {
+      const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+      const shortLines = lines.filter((l) => l.length <= 65).length;
+      if (lines.length >= 5 && shortLines / lines.length >= 0.8) return true;
+    }
+    return false;
+  };
+
+  return entries.map((entry, idx) => {
+    const terms = extractTitleSearchTerms(entry.title);
+    if (!terms.length) return entry;
+    const isSelfContents = /\b(?:table\s+of\s+)?contents\b/i.test(entry.title);
+
+    const currentPage = entry.pageNumber;
+    const currentText = typeof currentPage === 'number' ? (pageTexts[currentPage - 1] ?? '') : '';
+    const currentHasText = currentText.replace(/\s+/g, '').length >= 40;
+    const currentOnContents = typeof currentPage === 'number' && !isSelfContents && isContentsPage(currentPage, currentText);
+
+    // If current destination has narrative text (and is not a TOC page) and its opening matches the title, trust it.
+    if (typeof currentPage === 'number' && currentHasText && !currentOnContents && pageHeadingMatchesTitle(currentText, terms)) {
+      return entry;
+    }
+
+    // Relocate if the current page is missing/empty/front-matter, lands on a TOC page, or lacks the heading.
+    const shouldRelocate =
+      typeof currentPage !== 'number' ||
+      !currentHasText ||
+      currentOnContents ||
+      (currentPage <= 5 && !pageHeadingMatchesTitle(currentText, terms));
+
+    if (!shouldRelocate) return entry;
+
+    const prevVerified = entries
+      .slice(0, idx)
+      .reverse()
+      .find((e) => {
+        if (typeof e.pageNumber !== 'number') return false;
+        const t = pageTexts[e.pageNumber - 1] ?? '';
+        return t.trim().length >= 40 && !isContentsPage(e.pageNumber, t);
+      })?.pageNumber;
+    const nextVerified = entries
+      .slice(idx + 1)
+      .find((e) => {
+        if (typeof e.pageNumber !== 'number') return false;
+        const t = pageTexts[e.pageNumber - 1] ?? '';
+        return t.trim().length >= 40 && !isContentsPage(e.pageNumber, t);
+      })?.pageNumber;
+
+    const minSearch = Math.max(3, prevVerified ?? 3);
+    const maxSearch = Math.min(pageTexts.length, nextVerified ?? Math.min(pageTexts.length, (currentPage ?? 1) + 40));
+
+    for (let p = minSearch; p <= maxSearch; p += 1) {
+      const candidateText = pageTexts[p - 1] ?? '';
+      if (candidateText.replace(/\s+/g, '').length < 60) continue;
+      if (!isSelfContents && isContentsPage(p, candidateText)) continue;
+      if (pageHeadingMatchesTitle(candidateText, terms)) {
+        return { ...entry, pageNumber: p };
+      }
+    }
+
+    return entry;
+  });
+}
+
+/**
+ * Canonical navigation resolver shared by both the Original PDF Reader and Audiobook Catalogue:
+ * 1. Merges PDF outline with verified printed-contents internal hyperlinks.
+ * 2. Verifies destinations against extracted page text so misplaced front-matter bookmarks
+ *    (e.g., pointing to an image-only title page or TOC page) resolve to the true chapter start page.
+ */
+export function resolveVerifiedPdfNavigation(
+  outline: PdfOutlineEntry[],
+  contentsLinks: PdfContentsLinkEntry[],
+  pageTexts: string[],
+): PdfOutlineEntry[] {
+  const merged = mergePdfNavigationEntries(outline, contentsLinks);
+  const contentsSourcePages = new Set(contentsLinks.map((l) => l.sourcePage));
+  return verifyNavigationDestinations(merged, pageTexts, contentsSourcePages);
 }
 
 /** Merge printed contents links into the PDF outline without duplicating matching titles.
@@ -568,7 +690,7 @@ export async function importPdfFile(
 
     onProgress({ phase: 'extracting', completed: pageCount, total: pageCount, message: 'Checking linked contents entries…' });
     const contentsLinks = await extractPdfContentsLinks(document, pageTexts);
-    const mergedOutline = mergePdfNavigationEntries(outline, contentsLinks);
+    const mergedOutline = resolveVerifiedPdfNavigation(outline, contentsLinks, pageTexts);
     const navigationEntries = detectChaptersFromStructure(structuredPages, mergedOutline);
     const hasSelectableText = pagesWithText > 0;
     const likelyScanned = pageCount > 0 && pagesWithText / pageCount < 0.35;

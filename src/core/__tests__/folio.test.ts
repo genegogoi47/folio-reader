@@ -5,12 +5,19 @@ import {
   groupTextItemsIntoLines,
   mergePdfNavigationEntries,
   normaliseNavigationTitle,
+  resolveVerifiedPdfNavigation,
   textItemsInsideAnnotation,
 } from '../pdf/pdfImport';
 import { detectChaptersFromStructure, extractStructuredLines, type StructuredPdfPage } from '../pdf/chapterDetection';
 import { buildReflowBlocks } from '../pdf/reflow';
-import { splitTextForTts } from '../audio/phononAdapter';
+import { CURATED_ENGLISH_VOICES, splitTextForTts } from '../audio/phononAdapter';
 import { buildBookAudioQueue } from '../audio/audioQueue';
+import { buildAudiobookCatalogue } from '../audio/bookChapters';
+import {
+  findActiveCueIndex,
+  formatSourceLocation,
+  splitSentencesForReadAlong,
+} from '../audio/readAlong';
 import type { StoredAudioSegment } from '../storage/audioLibrary';
 
 describe('Metadata cleanup', () => {
@@ -202,5 +209,115 @@ describe('Audio TTS Chunking & MP3 Encoding', () => {
     const queueA = buildBookAudioQueue(segments, 'book-a');
     expect(queueA.map((s) => s.id)).toEqual(['a-3', 'a-4', 'a-10']);
     expect(buildBookAudioQueue(segments, 'book-b').map((s) => s.id)).toEqual(['b-1']);
+  });
+
+  it('exposes curated official English voices with real descriptions and URLs', () => {
+    expect(CURATED_ENGLISH_VOICES.length).toBeGreaterThanOrEqual(5);
+    expect(CURATED_ENGLISH_VOICES[0].id).toBe('default');
+    for (const v of CURATED_ENGLISH_VOICES.slice(1)) {
+      expect(v.url).toMatch(/^https:\/\/huggingface\.co\/gradium\/phonon-voices\/resolve\/main\/voices\/.+\.safetensors$/);
+      expect(v.description.length).toBeGreaterThan(10);
+    }
+  });
+
+  it('builds clean audiobook chapters: filters front matter, deduplicates, groups subsections, and sets boundaries', () => {
+    const raw = [
+      { title: 'Title Page', unitNumber: 2, level: 0 },
+      { title: 'Copyright', unitNumber: 3, level: 0 },
+      { title: 'Epigraph', unitNumber: 4, level: 0 },
+      { title: 'Contents', unitNumber: 6, level: 0 },
+      { title: 'Introduction: My Story', unitNumber: 8, level: 0 },
+      { title: 'The Fundamentals', unitNumber: 13, level: 0 },
+      { title: '1 The Surprising Power of Atomic Habits', unitNumber: 15, level: 1 },
+      { title: '1. The Surprising Power of Atomic Habits', unitNumber: 15, level: 1 },
+      { title: '2 How Your Habits Shape Your Identity', unitNumber: 29, level: 1 },
+      { title: 'Conclusion', unitNumber: 240, level: 0 },
+    ];
+
+    const catalogue = buildAudiobookCatalogue(raw, 250, 'Page');
+    expect(catalogue.map((c) => c.title)).toEqual([
+      'Introduction: My Story',
+      'The Fundamentals',
+      'Conclusion',
+    ]);
+    expect(catalogue[0]).toMatchObject({ startUnit: 8, endUnit: 12 });
+    expect(catalogue[1]).toMatchObject({ startUnit: 13, endUnit: 239 });
+    expect(catalogue[1].subsections).toHaveLength(2);
+    expect(catalogue[1].subsections[0]).toMatchObject({
+      title: '1 The Surprising Power of Atomic Habits',
+      startUnit: 15,
+      endUnit: 28,
+    });
+    expect(catalogue[1].subsections[1]).toMatchObject({
+      title: '2 How Your Habits Shape Your Identity',
+      startUnit: 29,
+      endUnit: 239,
+    });
+    expect(catalogue[2]).toMatchObject({ startUnit: 240, endUnit: 250 });
+  });
+
+  it('relocates outline entry from empty/title page 2 to actual heading on physical page 8', () => {
+    const pageTexts = [
+      '', // page 1: cover
+      '', // page 2: image-only title page (incorrect outline target)
+      'Copyright 2018 by James Clear. All rights reserved.', // page 3
+      'Epigraph quote here.', // page 4
+      '', // page 5
+      'Contents\nTitle Page\nCopyright\nEpigraph\nIntroduction: My Story\nThe Fundamentals\nWhy Tiny Changes Make a Big Difference', // page 6 (must be skipped!)
+      '1 The Surprising Power of Atomic Habits\n2 How Your Habits Shape Your Identity\n3 How to Build Better Habits\nThe 1st Law\nMake It Obvious\nChapters 4-7', // page 7 (contents continuation, must be skipped!)
+      'Introduction\nMy Story\nOn the final day of my sophomore year of high school, I was hit in the face with a baseball bat.', // page 8
+      'Body text of introduction page 9 with plenty of narrative words.',
+      'Body text of introduction page 10.',
+      'Body text of introduction page 11.',
+      'Body text of introduction page 12.',
+      'The Fundamentals\nWhy Tiny Changes Make a Big Difference\nIt is so easy to overestimate the importance of one defining moment.', // page 13
+    ];
+
+    const badOutline = [
+      { title: 'Title Page', pageNumber: 2, level: 0 },
+      { title: 'Copyright', pageNumber: 3, level: 0 },
+      { title: 'Introduction: My Story', pageNumber: 2, level: 0 },
+      { title: 'The Fundamentals', pageNumber: 13, level: 0 },
+    ];
+
+    // Case 1: No contentsLinks yet -> verifyNavigationDestinations relocates from page 2 to page 8
+    const verifiedNoLinks = resolveVerifiedPdfNavigation(badOutline, [], pageTexts);
+    expect(verifiedNoLinks.find((e) => e.title === 'Introduction: My Story')?.pageNumber).toBe(8);
+    expect(verifiedNoLinks.find((e) => e.title === 'The Fundamentals')?.pageNumber).toBe(13);
+
+    // Case 2: Printed contents link "My Story" -> page 8 overrides outline "Introduction: My Story" -> page 2
+    const verifiedWithLink = resolveVerifiedPdfNavigation(
+      badOutline,
+      [{ title: 'My Story', pageNumber: 8, level: 0, sourcePage: 6 }],
+      pageTexts,
+    );
+    expect(verifiedWithLink.find((e) => e.title === 'Introduction: My Story')?.pageNumber).toBe(8);
+
+    // Audiobook catalogue uses corrected canonical navigation: starts at page 8, ends at page 12
+    const catalogue = buildAudiobookCatalogue(
+      verifiedWithLink.map((e) => ({ title: e.title, unitNumber: e.pageNumber!, level: e.level })),
+      pageTexts.length,
+      'Page',
+    );
+    expect(catalogue[0]).toMatchObject({ title: 'Introduction: My Story', startUnit: 8, endUnit: 12 });
+    expect(catalogue[1]).toMatchObject({ title: 'The Fundamentals', startUnit: 13, endUnit: 13 });
+  });
+
+  it('maps Read Along sentence cues accurately by audio currentTime and formats PDF/EPUB locations', () => {
+    const sentences = splitSentencesForReadAlong('First sentence. Second sentence! Third sentence?');
+    expect(sentences).toEqual(['First sentence.', 'Second sentence!', 'Third sentence?']);
+
+    const cues = [
+      { text: 'First sentence.', startSeconds: 0, endSeconds: 1.4 },
+      { text: 'Second sentence!', startSeconds: 1.4, endSeconds: 3.1 },
+      { text: 'Third sentence?', startSeconds: 3.1, endSeconds: 4.5 },
+    ];
+    expect(findActiveCueIndex(cues, 0.5)).toBe(0);
+    expect(findActiveCueIndex(cues, 2.0)).toBe(1);
+    expect(findActiveCueIndex(cues, 4.2)).toBe(2);
+    expect(findActiveCueIndex(undefined, 2.0)).toBe(-1); // legacy segment without cues
+
+    expect(formatSourceLocation('PDF', 19, 256, 'Chapter 1')).toBe('PDF page 19 of 256');
+    expect(formatSourceLocation('EPUB', 3, 12, 'Chapter 1')).toBe('Chapter 1 · Section 3 of 12');
   });
 });
