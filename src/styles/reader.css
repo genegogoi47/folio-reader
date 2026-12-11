@@ -19,7 +19,7 @@
 .pdf-reader__back:hover, .pdf-reader__icon:hover, .pdf-reader__nav-button:hover:not(:disabled) { border-color: rgba(195,154,107,.5); background: rgba(195,154,107,.12); }
 .pdf-reader__book-heading { display: grid; min-width: 0; gap: 4px; text-align: center; }
 .pdf-reader__book-heading strong { overflow: hidden; color: #f3eee4; font-family: 'DM Serif Display', Georgia, serif; font-size: 17px; font-weight: 400; text-overflow: ellipsis; white-space: nowrap; }
-.pdf-reader__book-heading span { color: #9e9d91; font-size: 9px; letter-spacing: .35px; }
+.pdf-reader__book-heading span { overflow: hidden; color: #9e9d91; font-size: 9px; letter-spacing: .35px; text-overflow: ellipsis; white-space: nowrap; }
 .pdf-reader__top-actions { display: flex; align-items: center; justify-content: end; gap: 5px; }
 .pdf-reader__icon { width: 34px; height: 34px; padding: 0; }
 .pdf-reader__icon:disabled, .pdf-reader__nav-button:disabled { opacity: .32; cursor: not-allowed; }

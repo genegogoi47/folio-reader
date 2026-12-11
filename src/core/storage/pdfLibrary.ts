@@ -1,7 +1,7 @@
 import type { Book } from '../../types/book';
-
 import { cleanImportedBookMetadata } from '../documents/metadata';
-import type { PdfOutlineEntry } from '../pdf/pdfImport';
+import type { StructuredPdfPage } from '../pdf/chapterDetection';
+import type { PdfContentsLinkEntry, PdfOutlineEntry } from '../pdf/pdfImport';
 
 const DATABASE_NAME = 'folio-local-library';
 const DATABASE_VERSION = 1;
@@ -13,7 +13,11 @@ export type StoredPdfBook = {
   file: Blob;
   coverBlob: Blob;
   pageTexts: string[];
+  structuredPages?: StructuredPdfPage[];
   outline: PdfOutlineEntry[];
+  contentsLinks?: PdfContentsLinkEntry[];
+  contentsLinksScanned?: boolean;
+  contentsLinksVersion?: number;
   importedAt: string;
 };
 
@@ -70,7 +74,9 @@ export async function getImportedPdfBooks(): Promise<Book[]> {
       .map((record) => ({
         ...record.book,
         ...cleanImportedBookMetadata(record.book),
-        coverImageUrl: URL.createObjectURL(record.coverBlob),
+        coverImageUrl: record.coverBlob instanceof Blob && record.coverBlob.size > 0
+          ? URL.createObjectURL(record.coverBlob)
+          : undefined,
       }));
   } finally {
     database.close();
@@ -90,6 +96,72 @@ export async function getStoredPdf(id: string): Promise<StoredPdfBook | null> {
   }
 }
 
+export async function deleteImportedPdf(id: string): Promise<void> {
+  const database = await openLibraryDatabase();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const transaction = database.transaction(STORE_NAME, 'readwrite');
+      transaction.objectStore(STORE_NAME).delete(id);
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error ?? new Error('Could not delete this PDF.'));
+    });
+  } finally {
+    database.close();
+  }
+}
+
+/** Save the result of inspecting printed contents pages. Existing PDFs are re-indexed on first open. */
+export async function updatePdfContentsLinks(
+  id: string,
+  contentsLinks: PdfContentsLinkEntry[],
+): Promise<void> {
+  const database = await openLibraryDatabase();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const transaction = database.transaction(STORE_NAME, 'readwrite');
+      const store = transaction.objectStore(STORE_NAME);
+      const request = store.get(id);
+      request.onsuccess = () => {
+        const record = request.result as StoredPdfBook | undefined;
+        if (!record) return;
+        store.put({ ...record, contentsLinks, contentsLinksScanned: true, contentsLinksVersion: 3 });
+      };
+      request.onerror = () => reject(request.error ?? new Error('Could not read the saved PDF while updating its contents.'));
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error ?? new Error('Could not save detected contents links.'));
+      transaction.onabort = () => reject(transaction.error ?? new Error('Saving detected contents links was cancelled.'));
+    });
+  } finally {
+    database.close();
+  }
+}
+
+/** Cache OCR-extracted text for a single PDF page so it does not need to be scanned again. */
+export async function updatePdfOcrPageText(
+  id: string,
+  pageNumber: number,
+  text: string,
+): Promise<void> {
+  const database = await openLibraryDatabase();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const transaction = database.transaction(STORE_NAME, 'readwrite');
+      const store = transaction.objectStore(STORE_NAME);
+      const request = store.get(id);
+      request.onsuccess = () => {
+        const record = request.result as StoredPdfBook | undefined;
+        if (!record) return;
+        const pageTexts = [...(record.pageTexts ?? [])];
+        pageTexts[pageNumber - 1] = text;
+        store.put({ ...record, pageTexts });
+      };
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error ?? new Error('Could not save OCR text.'));
+    });
+  } finally {
+    database.close();
+  }
+}
 
 /** Persist the last-read PDF page and a percentage for the library card. */
 export async function updatePdfReadingProgress(

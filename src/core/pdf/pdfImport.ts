@@ -1,9 +1,15 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import type { Book } from '../../types/book';
 
+import type { Book } from '../../types/book';
 import { cleanBookAuthor, cleanBookTitle } from '../documents/metadata';
 import { saveImportedPdf } from '../storage/pdfLibrary';
+import {
+  assessPageLayout,
+  detectChaptersFromStructure,
+  extractStructuredLines,
+  type StructuredPdfPage,
+} from './chapterDetection';
 
 // Keep the worker bundled with the same pdfjs-dist version as the API.
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -21,18 +27,44 @@ export type PdfOutlineEntry = {
   level: number;
 };
 
+export type PdfContentsLinkEntry = PdfOutlineEntry & {
+  /** Physical PDF page on which this internal contents link was found. */
+  sourcePage: number;
+  /** Approximate linked-text size, used only to estimate hierarchy. */
+  fontSize?: number;
+};
+
 type PdfLoadingTask = ReturnType<typeof pdfjsLib.getDocument>;
-type PdfDocument = Awaited<PdfLoadingTask['promise']>;
+export type PdfDocument = Awaited<PdfLoadingTask['promise']>;
 type PdfOutlineNode = NonNullable<Awaited<ReturnType<PdfDocument['getOutline']>>>[number];
 
 export type ImportedPdfResult = {
   book: Book;
   pageTexts: string[];
   outline: PdfOutlineEntry[];
+  contentsLinks: PdfContentsLinkEntry[];
   file: Blob;
   coverBlob: Blob;
   hasSelectableText: boolean;
   likelyScanned: boolean;
+};
+
+type PositionedPdfTextItem = {
+  str?: string;
+  transform?: number[];
+  width?: number;
+  height?: number;
+};
+
+type PdfLinkAnnotation = {
+  subtype?: string;
+  rect?: number[] | null;
+  dest?: unknown;
+  url?: string | null;
+  unsafeUrl?: string | null;
+  action?: string | null;
+  title?: string;
+  contents?: string;
 };
 
 function cleanString(value: unknown): string | undefined {
@@ -117,6 +149,358 @@ function extractText(items: Array<{ str?: string; hasEOL?: boolean }>): string {
     .trim();
 }
 
+function isLikelyContentsStart(text: string): boolean {
+  const prefix = text.trimStart().slice(0, 140);
+  return /^(?:(?:\d{1,3}|[ivxlcdm]{1,8})[.)\s-]+)?(?:table\s+of\s+)?contents\b/i.test(prefix);
+}
+
+export function normaliseNavigationTitle(title: string): string {
+  return title.normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+type TextLineItem = {
+  text: string;
+  left: number;
+  right: number;
+  bottom: number;
+  top: number;
+  baseline: number;
+  fontSize: number;
+};
+
+type VisualTextLine = {
+  items: TextLineItem[];
+  left: number;
+  right: number;
+  bottom: number;
+  top: number;
+  baseline: number;
+  centerY: number;
+  fontSize: number;
+};
+
+export function groupTextItemsIntoLines(items: PositionedPdfTextItem[]): VisualTextLine[] {
+  const positioned: TextLineItem[] = [];
+  for (const item of items) {
+    if (typeof item.str !== 'string' || !item.str.trim() || !item.transform || item.transform.length < 6) continue;
+    const x = item.transform[4];
+    const baseline = item.transform[5];
+    const fontSize = Math.hypot(item.transform[0], item.transform[1])
+      || Math.hypot(item.transform[2], item.transform[3])
+      || Math.abs(item.height ?? 0)
+      || 10;
+    const height = Math.max(Math.abs(item.height ?? 0), Math.hypot(item.transform[2], item.transform[3]), fontSize, 3);
+    const width = Math.max(Math.abs(item.width ?? 0), 1);
+    positioned.push({
+      text: item.str.trim(),
+      left: Math.min(x, x + width),
+      right: Math.max(x, x + width),
+      bottom: baseline - height * 0.2,
+      top: baseline + height * 0.8,
+      baseline,
+      fontSize,
+    });
+  }
+
+  positioned.sort((a, b) => (Math.abs(a.baseline - b.baseline) > 2 ? b.baseline - a.baseline : a.left - b.left));
+
+  const lines: VisualTextLine[] = [];
+  for (const item of positioned) {
+    const existing = lines.find(
+      (line) => Math.abs(item.baseline - line.baseline) <= Math.max(2.2, Math.min(line.fontSize, item.fontSize) * 0.35),
+    );
+    if (existing) {
+      existing.items.push(item);
+      existing.left = Math.min(existing.left, item.left);
+      existing.right = Math.max(existing.right, item.right);
+      existing.bottom = Math.min(existing.bottom, item.bottom);
+      existing.top = Math.max(existing.top, item.top);
+      existing.centerY = (existing.bottom + existing.top) / 2;
+      existing.fontSize = (existing.fontSize * (existing.items.length - 1) + item.fontSize) / existing.items.length;
+    } else {
+      lines.push({
+        items: [item],
+        left: item.left,
+        right: item.right,
+        bottom: item.bottom,
+        top: item.top,
+        baseline: item.baseline,
+        centerY: (item.bottom + item.top) / 2,
+        fontSize: item.fontSize,
+      });
+    }
+  }
+
+  for (const line of lines) {
+    line.items.sort((a, b) => a.left - b.left);
+  }
+  return lines;
+}
+
+export function textItemsInsideAnnotation(
+  lines: VisualTextLine[],
+  rect: number[] | null | undefined,
+): { text: string; fontSize?: number } {
+  if (!rect || rect.length < 4) return { text: '' };
+  const rectLeft = Math.min(rect[0], rect[2]);
+  const rectRight = Math.max(rect[0], rect[2]);
+  const rectBottom = Math.min(rect[1], rect[3]);
+  const rectTop = Math.max(rect[1], rect[3]);
+  const rectHeight = Math.max(rectTop - rectBottom, 1);
+  const rectCenterY = (rectBottom + rectTop) / 2;
+
+  const candidateLines: Array<{
+    line: VisualTextLine;
+    items: TextLineItem[];
+    distY: number;
+    centerInRectStrict: boolean;
+  }> = [];
+
+  for (const line of lines) {
+    const lineHeight = Math.max(line.top - line.bottom, 1);
+    const overlapY = Math.max(0, Math.min(line.top, rectTop) - Math.max(line.bottom, rectBottom));
+    const verticalOverlapRatio = overlapY / lineHeight;
+    const centerInRect = line.centerY >= rectBottom && line.centerY <= rectTop;
+    const centerInRectStrict = line.centerY >= rectBottom + 1 && line.centerY <= rectTop - 1;
+
+    if (verticalOverlapRatio < 0.45 && !(centerInRect && verticalOverlapRatio >= 0.25)) continue;
+
+    const lineItems = line.items.filter((item) => {
+      const itemWidth = Math.max(item.right - item.left, 1);
+      const overlapX = Math.max(0, Math.min(item.right, rectRight) - Math.max(item.left, rectLeft));
+      const itemCenterX = (item.left + item.right) / 2;
+      return (itemCenterX >= rectLeft - 1.5 && itemCenterX <= rectRight + 1.5) || overlapX / itemWidth >= 0.4;
+    });
+
+    if (lineItems.length > 0) {
+      candidateLines.push({
+        line,
+        items: lineItems,
+        distY: Math.abs(line.centerY - rectCenterY),
+        centerInRectStrict,
+      });
+    }
+  }
+
+  if (!candidateLines.length) return { text: '' };
+
+  // Only allow multi-line merging when the annotation rect is genuinely >= 2.1 lines tall
+  // and every candidate line's vertical center falls strictly inside the rect.
+  const avgLineHeight = candidateLines.reduce((sum, c) => sum + (c.line.top - c.line.bottom), 0) / candidateLines.length;
+  const strictCentered = candidateLines.filter((c) => c.centerInRectStrict);
+  const selectedLines =
+    rectHeight >= avgLineHeight * 2.1 && strictCentered.length > 1
+      ? strictCentered
+      : [candidateLines.reduce((best, curr) => (curr.distY < best.distY ? curr : best))];
+
+  const matchedItems = selectedLines.flatMap((entry) => entry.items);
+  const text = matchedItems.map((item) => item.text).join(' ').replace(/\s+/g, ' ').trim();
+  const fontSize = matchedItems.length
+    ? matchedItems.reduce((sum, item) => sum + item.fontSize, 0) / matchedItems.length
+    : undefined;
+  return { text, fontSize };
+}
+
+async function resolveLinkDestination(document: PdfDocument, destinationValue: unknown): Promise<number | undefined> {
+  try {
+    const destination = typeof destinationValue === 'string'
+      ? await document.getDestination(destinationValue)
+      : destinationValue;
+    if (!Array.isArray(destination) || !destination[0]) return undefined;
+    return (await document.getPageIndex(destination[0])) + 1;
+  } catch {
+    return undefined;
+  }
+}
+
+async function extractLinksFromPage(
+  document: PdfDocument,
+  pageNumber: number,
+): Promise<PdfContentsLinkEntry[]> {
+  const page = await document.getPage(pageNumber);
+  try {
+    const [annotations, textContent] = await Promise.all([
+      page.getAnnotations({ intent: 'display' }),
+      page.getTextContent(),
+    ]);
+    const positionedItems = textContent.items as unknown as PositionedPdfTextItem[];
+    const lines = groupTextItemsIntoLines(positionedItems);
+    const links = annotations as unknown as PdfLinkAnnotation[];
+    const pageEntries: Array<PdfContentsLinkEntry & { sortY: number; sortX: number }> = [];
+
+    for (const annotation of links) {
+      if (annotation.subtype !== 'Link' || annotation.url || annotation.unsafeUrl) continue;
+      const pageDestination = await resolveLinkDestination(document, annotation.dest);
+      if (!pageDestination || pageDestination < 1 || pageDestination > document.numPages) continue;
+      if (pageDestination === pageNumber) continue;
+
+      const matched = textItemsInsideAnnotation(lines, annotation.rect);
+      const title = cleanString(matched.text || annotation.contents || annotation.title);
+      if (!title || title.length < 2 || /^https?:\/\//i.test(title) || /^(?:\d+|[ivxlcdm]+)$/i.test(title)) continue;
+
+      const rect = annotation.rect ?? [];
+      pageEntries.push({
+        title,
+        pageNumber: pageDestination,
+        level: 0,
+        sourcePage: pageNumber,
+        fontSize: matched.fontSize,
+        sortY: rect.length >= 4 ? Math.max(rect[1], rect[3]) : 0,
+        sortX: rect.length >= 4 ? Math.min(rect[0], rect[2]) : 0,
+      });
+    }
+
+    pageEntries.sort((a, b) => Math.abs(a.sortY - b.sortY) > 2.5
+      ? b.sortY - a.sortY
+      : a.sortX - b.sortX);
+
+    return pageEntries.map((entry) => ({
+      title: entry.title,
+      pageNumber: entry.pageNumber,
+      level: entry.level,
+      sourcePage: entry.sourcePage,
+      fontSize: entry.fontSize,
+    }));
+  } finally {
+    page.cleanup();
+  }
+}
+
+/**
+ * Extract internal PDF hyperlinks from pages that look like a printed contents spread.
+ * Only the first 100 pages are considered for the initial Contents heading; continuation
+ * pages are included only while they contain internal links. No OCR or guessed page numbers
+ * are used here.
+ */
+export async function extractPdfContentsLinks(
+  document: PdfDocument,
+  pageTexts: string[],
+): Promise<PdfContentsLinkEntry[]> {
+  const scanLimit = Math.min(pageTexts.length, 100);
+  const startPages: number[] = [];
+  for (let index = 0; index < scanLimit; index += 1) {
+    if (isLikelyContentsStart(pageTexts[index] ?? '')) startPages.push(index + 1);
+  }
+  if (!startPages.length) return [];
+
+  const starts = new Set(startPages);
+  const visited = new Set<number>();
+  const allEntries: PdfContentsLinkEntry[] = [];
+
+  for (const startPage of startPages) {
+    for (let offset = 0; offset < 4; offset += 1) {
+      const pageNumber = startPage + offset;
+      if (pageNumber > document.numPages || visited.has(pageNumber)) break;
+      if (offset > 0 && starts.has(pageNumber)) break;
+      visited.add(pageNumber);
+
+      let entries: PdfContentsLinkEntry[] = [];
+      try {
+        entries = await extractLinksFromPage(document, pageNumber);
+      } catch {
+        // A malformed annotation on one page should not prevent importing the PDF.
+        break;
+      }
+
+      if (offset > 0 && entries.length === 0) break;
+      allEntries.push(...entries);
+    }
+  }
+
+  const seen = new Set<string>();
+  const unique = allEntries.filter((entry) => {
+    const key = `${normaliseNavigationTitle(entry.title)}|${entry.pageNumber}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+
+  const sizes = unique.map((entry) => entry.fontSize).filter((value): value is number => typeof value === 'number' && value > 0).sort((a, b) => a - b);
+  const medianSize = sizes.length ? sizes[Math.floor(sizes.length / 2)] : 0;
+  const hasDistinctHeadingSizes = sizes.length > 2 && sizes[sizes.length - 1] >= medianSize * 1.2;
+
+  return unique.map((entry) => ({
+    ...entry,
+    // Larger linked headings (for example, "The 1st Law") sit above their smaller entries.
+    level: hasDistinctHeadingSizes && (entry.fontSize ?? 0) < medianSize * 1.12 ? 1 : 0,
+  }));
+}
+
+function stripLeadingChapterPrefix(normalized: string): string {
+  return normalized
+    .replace(/^(?:chapter|part|section|book)\s+(?:\d+|[ivxlcdm]+)\s+/i, '')
+    .replace(/^\d+\s+/, '')
+    .trim();
+}
+
+function titlesReferToSameEntry(a: string, b: string): boolean {
+  const normA = normaliseNavigationTitle(a);
+  const normB = normaliseNavigationTitle(b);
+  if (!normA || !normB) return false;
+  if (normA === normB) return true;
+  const strippedA = stripLeadingChapterPrefix(normA);
+  const strippedB = stripLeadingChapterPrefix(normB);
+  if (strippedA.length >= 4 && strippedA === strippedB) return true;
+  return false;
+}
+
+/** Merge printed contents links into the PDF outline without duplicating matching titles.
+ * A direct internal link destination takes precedence over a potentially inaccurate outline
+ * destination for the same title. Unmatched printed links are inserted in page order.
+ */
+export function mergePdfNavigationEntries(
+  outline: PdfOutlineEntry[],
+  contentsLinks: PdfContentsLinkEntry[],
+): PdfOutlineEntry[] {
+  if (!contentsLinks.length) return outline;
+
+  const unusedLinks = [...contentsLinks];
+  const merged = outline.map((entry) => {
+    const matchIndex = unusedLinks.findIndex(
+      (link) =>
+        titlesReferToSameEntry(entry.title, link.title) ||
+        (entry.pageNumber && link.pageNumber === entry.pageNumber && (
+          normaliseNavigationTitle(entry.title).includes(normaliseNavigationTitle(link.title)) ||
+          normaliseNavigationTitle(link.title).includes(normaliseNavigationTitle(entry.title))
+        )),
+    );
+    if (matchIndex < 0) return entry;
+    const [match] = unusedLinks.splice(matchIndex, 1);
+    return { ...entry, pageNumber: match.pageNumber ?? entry.pageNumber };
+  });
+
+  for (const link of unusedLinks) {
+    const key = normaliseNavigationTitle(link.title);
+    if (!key) continue;
+    const alreadyExists = merged.some(
+      (entry) =>
+        titlesReferToSameEntry(entry.title, link.title) ||
+        (entry.pageNumber && link.pageNumber === entry.pageNumber && (
+          normaliseNavigationTitle(entry.title).includes(key) ||
+          key.includes(normaliseNavigationTitle(entry.title))
+        )),
+    );
+    if (alreadyExists) continue;
+
+    const newEntry: PdfOutlineEntry = { title: link.title, pageNumber: link.pageNumber, level: link.level };
+    if (typeof link.pageNumber === 'number') {
+      const insertAt = merged.findIndex(
+        (entry) => typeof entry.pageNumber === 'number' && entry.pageNumber > link.pageNumber!,
+      );
+      if (insertAt >= 0) {
+        merged.splice(insertAt, 0, newEntry);
+        continue;
+      }
+    }
+    merged.push(newEntry);
+  }
+  return merged;
+}
+
 export async function importPdfFile(
   file: File,
   onProgress: (progress: PdfImportProgress) => void,
@@ -125,7 +509,6 @@ export async function importPdfFile(
     throw new Error('Please choose a PDF file. EPUB import will be added in a later milestone.');
   }
   if (file.size === 0) throw new Error('This PDF is empty. Please choose another file.');
-
   let loadingTask: PdfLoadingTask | undefined;
   try {
     onProgress({ phase: 'opening', completed: 0, total: 1, message: 'Opening your PDF…' });
@@ -145,18 +528,33 @@ export async function importPdfFile(
     onProgress({ phase: 'cover', completed: 0, total: pageCount, message: 'Preserving the original first page…' });
     const coverBlob = await renderCover(document);
     const outline = await resolveOutline(document, await document.getOutline());
-
     const pageTexts: string[] = [];
+    const structuredPages: StructuredPdfPage[] = [];
     let pagesWithText = 0;
     for (let pageNumber = 1; pageNumber <= pageCount; pageNumber += 1) {
       const page = await document.getPage(pageNumber);
+      const viewport = page.getViewport({ scale: 1 });
       let text = '';
+      let lines: StructuredPdfPage['lines'] = [];
       try {
         const content = await page.getTextContent();
         text = extractText(content.items as Array<{ str?: string; hasEOL?: boolean }>);
+        lines = extractStructuredLines(
+          content.items as Array<{ str?: string; transform?: number[]; width?: number; height?: number; fontName?: string }>,
+          content.styles as Record<string, { fontFamily?: string }>,
+        );
       } catch {
         // Preserve the page in the source PDF even if its text layer cannot be read.
       }
+      const layout = assessPageLayout(pageNumber, lines, viewport.width);
+      structuredPages.push({
+        pageNumber,
+        width: viewport.width,
+        height: viewport.height,
+        lines,
+        hasComplexLayout: layout.hasComplexLayout,
+        isFrontMatter: layout.isFrontMatter,
+      });
       pageTexts.push(text);
       if (text.replace(/\s/g, '').length >= 20) pagesWithText += 1;
       page.cleanup();
@@ -168,6 +566,10 @@ export async function importPdfFile(
       });
     }
 
+    onProgress({ phase: 'extracting', completed: pageCount, total: pageCount, message: 'Checking linked contents entries…' });
+    const contentsLinks = await extractPdfContentsLinks(document, pageTexts);
+    const mergedOutline = mergePdfNavigationEntries(outline, contentsLinks);
+    const navigationEntries = detectChaptersFromStructure(structuredPages, mergedOutline);
     const hasSelectableText = pagesWithText > 0;
     const likelyScanned = pageCount > 0 && pagesWithText / pageCount < 0.35;
     const id = crypto.randomUUID();
@@ -183,7 +585,7 @@ export async function importPdfFile(
       cover: 'sand',
       coverEyebrow: author === 'Unknown author' ? 'YOUR LIBRARY' : author.toUpperCase(),
       coverTitle: coverFallbackTitle(title),
-      chapterCount: outline.length || undefined,
+      chapterCount: navigationEntries.length || undefined,
       pageCount,
       sourceId: id,
       sourceName: file.name,
@@ -201,7 +603,11 @@ export async function importPdfFile(
       file,
       coverBlob,
       pageTexts,
-      outline,
+      structuredPages,
+      outline: navigationEntries,
+      contentsLinks,
+      contentsLinksScanned: true,
+      contentsLinksVersion: 3,
       importedAt: new Date().toISOString(),
     });
     return { ...book, coverImageUrl: URL.createObjectURL(coverBlob) };

@@ -20,7 +20,7 @@ export function cleanBookTitle(value: unknown): string | undefined {
   );
 
   // Remove common ebook-download labels, with or without a domain suffix.
-  const knownSource = '(?:pdf[\\s_-]*drive(?:\\.com)?|pdf[\\s_-]*coffee(?:\\.com)?|z[\\s_-]*library(?:\\.org)?|annas[\\s_-]*archive(?:\\.org)?|library[\\s_-]*gen(?:\\.li)?)';
+  const knownSource = '(?:pdf[\\s_-]*drive(?:\\.com)?|pdf[\\s_-]*coffee(?:\\.com)?|z[\\s_-]*library(?:\\.org)?|anna\'?s[\\s_-]*archive(?:\\.org)?|library[\\s_-]*gen(?:\\.li)?)';
   result = result.replace(new RegExp(`\\s*[([]\\s*${knownSource}\\s*[)\\]]\\s*$`, 'i'), '');
   result = result.replace(new RegExp(`\\s*(?:[-–—|_]\\s*)?${knownSource}\\s*$`, 'i'), '');
 
