@@ -16,6 +16,7 @@ type Props = {
   onNext?: () => void;
   onSavePosition?: (id: string, seconds: number) => void;
   onClose: () => void;
+  onPlaybackStarted?: (segment: StoredAudioSegment) => void;
   onEnded?: () => void;
   onError?: (message: string) => void;
   onOpenSettings: () => void;
@@ -37,6 +38,7 @@ export function AudioMiniPlayer({
   onNext,
   onSavePosition,
   onClose,
+  onPlaybackStarted,
   onEnded,
   onError,
   onOpenSettings,
@@ -46,11 +48,13 @@ export function AudioMiniPlayer({
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const onPrevRef = useRef(onPrev);
   const onNextRef = useRef(onNext);
+  const onStartedRef = useRef(onPlaybackStarted);
   const onEndedRef = useRef(onEnded);
   const onSaveRef = useRef(onSavePosition);
   const onErrorRef = useRef(onError);
   onPrevRef.current = onPrev;
   onNextRef.current = onNext;
+  onStartedRef.current = onPlaybackStarted;
   onEndedRef.current = onEnded;
   onSaveRef.current = onSavePosition;
   onErrorRef.current = onError;
@@ -74,8 +78,15 @@ export function AudioMiniPlayer({
     audio.playbackRate = speed;
     audioRef.current = audio;
     let lastSaved = 0;
+    let startedNotified = false;
 
-    const onPlay = () => setPlaying(true);
+    const onPlay = () => {
+      setPlaying(true);
+      if (!startedNotified) {
+        startedNotified = true;
+        onStartedRef.current?.(segment);
+      }
+    };
     const onPause = () => {
       setPlaying(false);
       onSaveRef.current?.(segment.id, audio.currentTime);

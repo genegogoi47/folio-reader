@@ -631,6 +631,116 @@
   gap: 4px;
 }
 
+.generation-mode-card {
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--paper-raised);
+  padding: 20px 22px;
+  margin-bottom: 28px;
+  display: grid;
+  gap: 14px;
+}
+
+.theme-dark .generation-mode-card {
+  background: #242721;
+  border-color: #353830;
+}
+
+.generation-mode-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.generation-mode-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(167, 123, 79, .35);
+  background: rgba(167, 123, 79, .12);
+  color: var(--brass-deep);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.theme-dark .generation-mode-status {
+  color: #e6cca8;
+}
+
+.generation-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px;
+}
+
+.generation-mode-option {
+  display: grid;
+  gap: 5px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--paper);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color .16s ease, background .16s ease;
+}
+
+.generation-mode-option:hover:not(:disabled) {
+  border-color: var(--brass);
+}
+
+.generation-mode-option.is-selected {
+  border-color: var(--brass);
+  background: #efe7d9;
+}
+
+.generation-mode-option:disabled {
+  opacity: .6;
+  cursor: not-allowed;
+}
+
+.theme-dark .generation-mode-option {
+  background: #1c1e19;
+  border-color: #353830;
+}
+
+.theme-dark .generation-mode-option.is-selected {
+  background: #2e2a22;
+}
+
+.generation-mode-option strong {
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.generation-mode-option span {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted-dark);
+}
+
+.generation-mode-warning {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(167, 123, 79, .4);
+  background: rgba(167, 123, 79, .1);
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.generation-mode-details {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+  display: grid;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--muted-dark);
+}
+
 @media (max-width: 900px) {
   .audio-mini-player {
     left: 12px;

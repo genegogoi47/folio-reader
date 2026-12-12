@@ -1,6 +1,7 @@
 import { concatPcm, encodeWav, PhononTTS, type LoadProgress } from 'phonon-tts';
 
-export type ListeningPerformanceMode = 'recommended' | 'speed' | 'battery';
+export type GenerationMode = 'cpu-single' | 'cpu-multi' | 'webgpu' | 'auto';
+export type ListeningPerformanceMode = GenerationMode;
 export type TtsBackend = 'cpu-multi' | 'cpu-single' | 'webgpu';
 
 export type CuratedVoice = {
@@ -9,6 +10,28 @@ export type CuratedVoice = {
   locale: string;
   description: string;
   url?: string;
+};
+
+export type RuntimeBackendStatus = {
+  requestedMode: GenerationMode;
+  requestedDevice: 'cpu' | 'webgpu' | 'auto';
+  requestedThreads: number | 'auto';
+  actualDevice: 'cpu' | 'webgpu' | null;
+  actualThreads: number | null;
+  deviceReason: string;
+  threadsReason: string;
+  modelLoadMs?: number;
+  fallbackNotice?: string;
+};
+
+export type BenchmarkMeasurement = {
+  mode: GenerationMode;
+  actualDevice: 'cpu' | 'webgpu';
+  actualThreads: number;
+  modelLoadMs: number;
+  generationMs: number;
+  audioSeconds: number;
+  realTimeFactor: number;
 };
 
 const VOICE_BASE = 'https://huggingface.co/gradium/phonon-voices/resolve/main/';
@@ -60,22 +83,24 @@ export const CURATED_ENGLISH_VOICES: CuratedVoice[] = [
   },
 ];
 
-const PERF_KEY = 'folio-listening-performance';
+const MODE_KEY = 'folio-generation-mode';
 const VOICE_KEY = 'folio-selected-voice';
 
-export function loadPerformanceMode(): ListeningPerformanceMode {
+export function loadGenerationMode(): GenerationMode {
   try {
-    const val = window.localStorage.getItem(PERF_KEY);
-    if (val === 'recommended' || val === 'speed' || val === 'battery') return val;
+    const val = window.localStorage.getItem(MODE_KEY);
+    if (val === 'cpu-single' || val === 'cpu-multi' || val === 'webgpu' || val === 'auto') {
+      return val;
+    }
   } catch {
     // Ignore storage errors.
   }
-  return 'recommended';
+  return 'cpu-single';
 }
 
-export function savePerformanceMode(mode: ListeningPerformanceMode): void {
+export function saveGenerationMode(mode: GenerationMode): void {
   try {
-    window.localStorage.setItem(PERF_KEY, mode);
+    window.localStorage.setItem(MODE_KEY, mode);
   } catch {
     // Ignore storage errors.
   }
@@ -109,31 +134,69 @@ export function detectRuntimeCapabilities(): {
   };
 }
 
-function resolveLoadConfig(mode: ListeningPerformanceMode): {
-  device: 'cpu' | 'auto' | 'webgpu';
+export function resolveGenerationConfig(mode: GenerationMode): {
+  device: 'cpu' | 'webgpu' | 'auto';
   threads: number | 'auto';
 } {
-  const caps = detectRuntimeCapabilities();
-  if (mode === 'battery') {
-    return { device: 'cpu', threads: 1 };
+  switch (mode) {
+    case 'cpu-single':
+      return { device: 'cpu', threads: 1 };
+    case 'cpu-multi':
+      return { device: 'cpu', threads: 'auto' };
+    case 'webgpu':
+      return { device: 'webgpu', threads: 1 };
+    case 'auto':
+    default:
+      return { device: 'auto', threads: 'auto' };
   }
-  if (mode === 'speed') {
+}
+
+export function getModeAvailability(
+  mode: GenerationMode,
+  caps = detectRuntimeCapabilities(),
+): { available: boolean; reason?: string } {
+  if (mode === 'cpu-multi' && !caps.crossOriginIsolated) {
     return {
-      device: caps.hasWebGpu ? 'auto' : 'cpu',
-      threads: caps.crossOriginIsolated ? 'auto' : 1,
+      available: false,
+      reason: 'Requires browser cross-origin isolation (COOP/COEP headers), which is not active on this host.',
     };
   }
-  // Recommended: reliable CPU execution, multithreaded only when cross-origin isolated.
+  if (mode === 'webgpu' && !caps.hasWebGpu) {
+    return {
+      available: false,
+      reason: 'WebGPU is not supported in this browser.',
+    };
+  }
+  return { available: true };
+}
+
+export function buildRuntimeStatus(
+  requestedMode: GenerationMode,
+  tts: Pick<PhononTTS, 'device' | 'threads' | 'deviceReason' | 'threadsReason'>,
+  modelLoadMs?: number,
+): RuntimeBackendStatus {
+  const cfg = resolveGenerationConfig(requestedMode);
+  let fallbackNotice: string | undefined;
+
+  if (requestedMode === 'cpu-multi' && tts.threads <= 1) {
+    fallbackNotice = `Multiple CPU threads are unavailable in this browser (${tts.threadsReason}). Running in single-thread mode instead.`;
+  } else if (requestedMode === 'webgpu' && tts.device !== 'webgpu') {
+    fallbackNotice = `WebGPU could not be used (${tts.deviceReason}). Running on CPU instead.`;
+  }
+
   return {
-    device: 'cpu',
-    threads: caps.crossOriginIsolated ? 'auto' : 1,
+    requestedMode,
+    requestedDevice: cfg.device,
+    requestedThreads: cfg.threads,
+    actualDevice: tts.device,
+    actualThreads: tts.threads,
+    deviceReason: tts.deviceReason,
+    threadsReason: tts.threadsReason,
+    modelLoadMs,
+    fallbackNotice,
   };
 }
 
-/**
- * Split long page/section text into safe sentence-aligned chunks
- * respecting a ~5-minute audio generation safety cap (~4,500 chars).
- */
 export function splitTextForTts(text: string, maxCharsPerChunk = 420): string[] {
   const cleaned = text.replace(/\s+/g, ' ').trim();
   if (!cleaned) return [];
@@ -158,11 +221,28 @@ export function splitTextForTts(text: string, maxCharsPerChunk = 420): string[] 
 }
 
 let activeTtsPromise: Promise<PhononTTS> | null = null;
-let activeMode: ListeningPerformanceMode | null = null;
+let activeMode: GenerationMode | null = null;
+let lastRuntimeStatus: RuntimeBackendStatus | null = null;
+const statusListeners = new Set<(status: RuntimeBackendStatus | null) => void>();
 const dynamicVoiceUrls = new Map<string, string>();
 
 for (const v of CURATED_ENGLISH_VOICES) {
   if (v.url) dynamicVoiceUrls.set(v.id, v.url);
+}
+
+export function subscribeRuntimeStatus(listener: (status: RuntimeBackendStatus | null) => void): () => void {
+  statusListeners.add(listener);
+  listener(lastRuntimeStatus);
+  return () => {
+    statusListeners.delete(listener);
+  };
+}
+
+function notifyRuntimeStatus(status: RuntimeBackendStatus | null): void {
+  lastRuntimeStatus = status;
+  for (const listener of statusListeners) {
+    listener(status);
+  }
 }
 
 export async function fetchMoreEnglishVoices(): Promise<CuratedVoice[]> {
@@ -200,7 +280,7 @@ export async function fetchMoreEnglishVoices(): Promise<CuratedVoice[]> {
 }
 
 export async function ensureNarrationEngineLoaded(
-  mode: ListeningPerformanceMode,
+  mode: GenerationMode,
   onProgress?: (progress: LoadProgress) => void,
 ): Promise<PhononTTS> {
   if (activeTtsPromise && activeMode !== mode) {
@@ -212,7 +292,8 @@ export async function ensureNarrationEngineLoaded(
 
   if (!activeTtsPromise) {
     activeMode = mode;
-    const cfg = resolveLoadConfig(mode);
+    const cfg = resolveGenerationConfig(mode);
+    const loadStart = performance.now();
     activeTtsPromise = PhononTTS.load({
       lang: 'en',
       quant: 'q8',
@@ -220,14 +301,42 @@ export async function ensureNarrationEngineLoaded(
       device: cfg.device,
       threads: cfg.threads,
       onProgress,
+    }).then((tts) => {
+      const loadMs = Math.round(performance.now() - loadStart);
+      notifyRuntimeStatus(buildRuntimeStatus(mode, tts, loadMs));
+      return tts;
     }).catch((err) => {
       activeTtsPromise = null;
       activeMode = null;
+      notifyRuntimeStatus(null);
       throw err;
     });
   }
 
   return activeTtsPromise;
+}
+
+export async function reconfigureNarrationEngine(mode: GenerationMode): Promise<RuntimeBackendStatus> {
+  if (activeTtsPromise) {
+    const old = await activeTtsPromise.catch(() => null);
+    old?.dispose();
+    activeTtsPromise = null;
+    activeMode = null;
+  }
+  const tts = await ensureNarrationEngineLoaded(mode);
+  const status = lastRuntimeStatus ?? buildRuntimeStatus(mode, tts);
+  notifyRuntimeStatus(status);
+  return status;
+}
+
+export async function disposeNarrationEngine(): Promise<void> {
+  if (!activeTtsPromise) return;
+  const pending = activeTtsPromise;
+  activeTtsPromise = null;
+  activeMode = null;
+  const tts = await pending.catch(() => null);
+  tts?.dispose();
+  notifyRuntimeStatus(null);
 }
 
 async function resolveVoiceForEngine(tts: PhononTTS, voiceId: string): Promise<string | undefined> {
@@ -243,7 +352,7 @@ export async function generateNarrationPcm(
   text: string,
   options: {
     voiceId: string;
-    mode: ListeningPerformanceMode;
+    mode: GenerationMode;
     signal?: AbortSignal;
     onSetupProgress?: (progress: LoadProgress) => void;
     onChunkGenerated?: (chunksSoFar: number) => void;
@@ -275,10 +384,31 @@ export async function generateNarrationPcm(
 
 export async function previewVoiceSample(
   voiceId: string,
-  mode: ListeningPerformanceMode,
+  mode: GenerationMode,
 ): Promise<Blob> {
   const tts = await ensureNarrationEngineLoaded(mode);
   const voice = await resolveVoiceForEngine(tts, voiceId);
   const pcm = await tts.synth('Welcome to Folio. Settle in and enjoy your book.', { voice });
   return encodeWav(pcm, tts.sampleRate);
+}
+
+export async function runGenerationBenchmark(mode: GenerationMode): Promise<BenchmarkMeasurement> {
+  const status = await reconfigureNarrationEngine(mode);
+  const testSentence = 'Folio measures local narration speed using this short benchmark sentence.';
+  const genStart = performance.now();
+  const tts = await ensureNarrationEngineLoaded(mode);
+  const pcm = await tts.synth(testSentence);
+  const generationMs = Math.round(performance.now() - genStart);
+  const audioSeconds = pcm.length / Math.max(1, tts.sampleRate);
+  const realTimeFactor = generationMs > 0 ? audioSeconds / (generationMs / 1000) : 0;
+
+  return {
+    mode,
+    actualDevice: tts.device,
+    actualThreads: tts.threads,
+    modelLoadMs: status.modelLoadMs ?? 0,
+    generationMs,
+    audioSeconds,
+    realTimeFactor,
+  };
 }

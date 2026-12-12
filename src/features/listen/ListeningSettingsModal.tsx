@@ -3,9 +3,10 @@ import { Check, LoaderCircle, Volume2, X } from 'lucide-react';
 import {
   CURATED_ENGLISH_VOICES,
   fetchMoreEnglishVoices,
+  getModeAvailability,
   previewVoiceSample,
   type CuratedVoice,
-  type ListeningPerformanceMode,
+  type GenerationMode,
 } from '../../core/audio/phononAdapter';
 
 type Props = {
@@ -13,8 +14,8 @@ type Props = {
   onClose: () => void;
   selectedVoice: string;
   onSelectVoice: (voiceId: string) => void;
-  performanceMode: ListeningPerformanceMode;
-  onChangePerformance: (mode: ListeningPerformanceMode) => void;
+  performanceMode: GenerationMode;
+  onChangePerformance: (mode: GenerationMode) => void;
   onToast: (message: string) => void;
 };
 
@@ -118,24 +119,30 @@ export function ListeningSettingsModal({
           </div>
 
           <div style={{ display: 'grid', gap: 8 }}>
-            <strong style={{ fontSize: 13 }}>Listening performance</strong>
-            <div className="pdf-reader__segmented">
-              <button className={performanceMode === 'recommended' ? 'is-active' : ''} onClick={() => onChangePerformance('recommended')}>
-                Recommended
-              </button>
-              <button className={performanceMode === 'speed' ? 'is-active' : ''} onClick={() => onChangePerformance('speed')}>
-                Prioritize speed
-              </button>
-              <button className={performanceMode === 'battery' ? 'is-active' : ''} onClick={() => onChangePerformance('battery')}>
-                Battery friendly
-              </button>
+            <strong style={{ fontSize: 13 }}>Audio generation mode</strong>
+            <div className="pdf-reader__segmented" style={{ gridTemplateColumns: 'repeat(2, 1fr)' }}>
+              {([
+                ['cpu-single', 'CPU Single-thread'],
+                ['cpu-multi', 'CPU Multi-thread'],
+                ['webgpu', 'WebGPU'],
+                ['auto', 'Automatic'],
+              ] as const).map(([id, label]) => {
+                const avail = getModeAvailability(id);
+                return (
+                  <button
+                    key={id}
+                    className={performanceMode === id ? 'is-active' : ''}
+                    disabled={!avail.available}
+                    title={avail.reason}
+                    onClick={() => onChangePerformance(id)}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
             </div>
             <p style={{ margin: 0, fontSize: 11, color: 'var(--muted-dark)' }}>
-              {performanceMode === 'recommended'
-                ? 'Automatically chooses the best reliable balance for this device.'
-                : performanceMode === 'speed'
-                  ? 'Uses the fastest available processing on this device when supported.'
-                  : 'Uses a lighter, battery-conscious pace even if narration takes a little longer.'}
+              {getModeAvailability(performanceMode).reason ?? 'Changes apply to newly prepared chapters without interrupting current playback.'}
             </p>
           </div>
         </div>

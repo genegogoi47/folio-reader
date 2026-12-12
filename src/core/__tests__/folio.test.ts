@@ -10,7 +10,13 @@ import {
 } from '../pdf/pdfImport';
 import { detectChaptersFromStructure, extractStructuredLines, type StructuredPdfPage } from '../pdf/chapterDetection';
 import { buildReflowBlocks } from '../pdf/reflow';
-import { CURATED_ENGLISH_VOICES, splitTextForTts } from '../audio/phononAdapter';
+import {
+  buildRuntimeStatus,
+  CURATED_ENGLISH_VOICES,
+  getModeAvailability,
+  resolveGenerationConfig,
+  splitTextForTts,
+} from '../audio/phononAdapter';
 import { buildBookAudioQueue } from '../audio/audioQueue';
 import { buildAudiobookCatalogue } from '../audio/bookChapters';
 import {
@@ -319,5 +325,35 @@ describe('Audio TTS Chunking & MP3 Encoding', () => {
 
     expect(formatSourceLocation('PDF', 19, 256, 'Chapter 1')).toBe('PDF page 19 of 256');
     expect(formatSourceLocation('EPUB', 3, 12, 'Chapter 1')).toBe('Chapter 1 · Section 3 of 12');
+  });
+
+  it('maps all 4 generation modes to exact Phonon configurations and reports fallbacks accurately', () => {
+    expect(resolveGenerationConfig('cpu-single')).toEqual({ device: 'cpu', threads: 1 });
+    expect(resolveGenerationConfig('cpu-multi')).toEqual({ device: 'cpu', threads: 'auto' });
+    expect(resolveGenerationConfig('webgpu')).toEqual({ device: 'webgpu', threads: 1 });
+    expect(resolveGenerationConfig('auto')).toEqual({ device: 'auto', threads: 'auto' });
+
+    expect(getModeAvailability('cpu-multi', { crossOriginIsolated: false, hardwareConcurrency: 8, hasWebGpu: true }).available).toBe(false);
+    expect(getModeAvailability('cpu-multi', { crossOriginIsolated: true, hardwareConcurrency: 8, hasWebGpu: true }).available).toBe(true);
+    expect(getModeAvailability('webgpu', { crossOriginIsolated: false, hardwareConcurrency: 8, hasWebGpu: false }).available).toBe(false);
+    expect(getModeAvailability('webgpu', { crossOriginIsolated: false, hardwareConcurrency: 8, hasWebGpu: true }).available).toBe(true);
+
+    const fallbackMulti = buildRuntimeStatus('cpu-multi', {
+      device: 'cpu',
+      threads: 1,
+      deviceReason: 'requested',
+      threadsReason: 'the page is not cross-origin isolated',
+    });
+    expect(fallbackMulti.actualThreads).toBe(1);
+    expect(fallbackMulti.fallbackNotice).toMatch(/single-thread mode/i);
+
+    const webgpuOk = buildRuntimeStatus('webgpu', {
+      device: 'webgpu',
+      threads: 1,
+      deviceReason: 'requested',
+      threadsReason: 'default',
+    });
+    expect(webgpuOk.actualDevice).toBe('webgpu');
+    expect(webgpuOk.fallbackNotice).toBeUndefined();
   });
 });
